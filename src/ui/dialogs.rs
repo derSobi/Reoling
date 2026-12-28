@@ -11,7 +11,7 @@ use gtk4::{
     PasswordEntry, ScrolledWindow, Window,
 };
 use reoling::transport::lan_search::{self, Found};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -477,6 +477,7 @@ pub fn login(
     device_name: &str,
     username: &str,
     on_login: impl Fn(String, String, bool) + 'static,
+    on_cancel: impl Fn() + 'static,
 ) {
     let (window, content) = dialog(Some(parent), device_name, DIALOG_WIDTH);
 
@@ -503,11 +504,20 @@ pub fn login(
     user.set_activates_default(true);
     password.set_activates_default(true);
 
+    let submitted = Rc::new(Cell::new(false));
+    let closed = Rc::clone(&submitted);
+    window.connect_close_request(move |_| {
+        if !closed.get() {
+            on_cancel();
+        }
+        glib::Propagation::Proceed
+    });
     let w = window.clone();
     cancel.connect_clicked(move |_| w.close());
     let w = window.clone();
     let password_for_click = password.clone();
     login.connect_clicked(move |_| {
+        submitted.set(true);
         let password = &password_for_click;
         on_login(user.text().to_string(), password.text().to_string(), remember.is_active());
         w.close();

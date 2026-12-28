@@ -3599,7 +3599,8 @@ impl ReolinkClient {
         }
         self.download_cancel = None;
         self.connection.lock().await.disconnect().await;
-        let _ = self.logout().await;
+        let outcome = if self.logout().await.is_ok() { "sent" } else { "send failed" };
+        crate::diag::masked(format_args!("{}NEGOTIATION logout {outcome}", debug_prefix(self.debug_id, self.logged_in_at)));
     }
 }
 

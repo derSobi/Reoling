@@ -1,3 +1,4 @@
+use crate::ui::device_store::ConnectionPolicy;
 use crate::ui::download_job::DownloadJob;
 use crate::ui::playback_driver::{PlaybackCommand, PlaybackDriver, PLAYBACK_TICK};
 use crate::ui::video_view::VideoSink;
@@ -5,9 +6,10 @@ use reoling::{
     ChannelInfo, CivilTime, DeviceIdentity, DeviceKind, DeviceUpdate, RecordStream, ReolinkClient, ReplaySpeed,
     SettingsGates, SettingsPage, SettingsTarget, SettingsWrite, StreamProfile, VideoFrame, VideoType, WriteOutcome,
 };
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio_stream::StreamExt;
 
@@ -18,6 +20,8 @@ pub use crate::ui::playback_driver::{FileSpan, PlaybackEvent, PlayerPhase, Playe
 pub enum DeviceEvent {
     /// Logged in; carries the device's own name and model.
     Connected(DeviceIdentity),
+    /// Initial address discovery completed; an idle model-detection login may now be released.
+    Initialized,
     /// The address a device added by UID reports for itself, on the network this machine is on (`network`).
     /// `confirmed`: a connection to that address reported the device's UID; otherwise something else is there.
     LanAddress { ip: std::net::Ipv4Addr, network: std::net::Ipv4Addr, confirmed: bool },
@@ -336,6 +340,9 @@ pub struct DeviceLink {
     /// thread skip the device work of commands a newer one supersedes (only
     /// the newest opens anything; every intent is still recorded).
     playback_gen: Arc<AtomicU64>,
+    downloads: RefCell<HashMap<u64, usize>>,
+    closing: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Recorded-video playback. Every command first stops live video on the
@@ -407,7 +414,25 @@ impl DeviceLink {
     /// asked for meanwhile waits until the download is over. Answered as
     /// `Download` events.
     pub fn download(&self, request: DownloadRequest) {
-        let _ = self.commands.send(Command::Download(request));
+        let session = request.session;
+        if self.commands.send(Command::Download(request)).is_ok() {
+            *self.downloads.borrow_mut().entry(session).or_default() += 1;
+        }
+    }
+
+    /// An on-demand connection stays open until any requested download finishes.
+    pub fn has_download(&self) -> bool {
+        !self.downloads.borrow().is_empty()
+    }
+
+    pub fn download_finished(&self, session: u64) {
+        let mut downloads = self.downloads.borrow_mut();
+        if let Some(count) = downloads.get_mut(&session) {
+            *count -= 1;
+            if *count == 0 {
+                downloads.remove(&session);
+            }
+        }
     }
 
     /// Stops the running download; its partial file is removed.
@@ -605,6 +630,8 @@ impl DeviceLink {
 
     /// Tells the device we are leaving.
     pub fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.shutdown_notify.notify_one();
         let _ = self.commands.send(Command::Shutdown);
     }
 }
@@ -772,6 +799,23 @@ pub const TRIAL_TIMED_OUT: &str =
 pub const TRIAL_LOST: &str =
     "The connection broke while Reoling tried another request form. The diagnostic log has the details.";
 
+#[derive(Debug, PartialEq, Eq)]
+enum AddressAction {
+    SaveVerified,
+    Probe,
+    Ignore,
+}
+
+fn address_action(ip: std::net::Ipv4Addr, won_by: Option<IpAddr>, rejected: Option<std::net::Ipv4Addr>, on_demand: bool) -> AddressAction {
+    if won_by == Some(IpAddr::V4(ip)) {
+        AddressAction::SaveVerified
+    } else if Some(ip) == rejected || on_demand {
+        AddressAction::Ignore
+    } else {
+        AddressAction::Probe
+    }
+}
+
 /// Connects and logs in to a device on a dedicated thread with its own
 /// tokio runtime, and keeps the connection up: it listens for pushes (the
 /// channel list) and streams a channel on request. GTK is never touched from
@@ -803,6 +847,7 @@ pub fn spawn_device(
     saved: Option<std::net::Ipv4Addr>,
     rejected: Option<std::net::Ipv4Addr>,
     learn_address: bool,
+    connection_policy: ConnectionPolicy,
     sink_request_tx: tokio::sync::mpsc::Sender<SinkRequest>,
     replay_sink_request_tx: tokio::sync::mpsc::Sender<ReplaySinkRequest>,
     audio_out: std::sync::Arc<crate::ui::audio::AudioOutput>,
@@ -815,6 +860,10 @@ pub fn spawn_device(
     let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     let playback_gen = Arc::new(AtomicU64::new(0));
     let driver_gen = Arc::clone(&playback_gen);
+    let closing = Arc::new(AtomicBool::new(false));
+    let thread_closing = Arc::clone(&closing);
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+    let thread_notify = Arc::clone(&shutdown_notify);
 
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
@@ -874,6 +923,14 @@ pub fn spawn_device(
                     return;
                 }
             };
+            // A canceled connection may finish the network handshake before the
+            // device thread can process Shutdown. Release it before further requests.
+            if thread_closing.load(Ordering::Acquire) {
+                if logged_in {
+                    client.disconnect().await;
+                }
+                return;
+            }
             if !logged_in {
                 match client.login(&username, &password).await {
                     Ok(_) => {}
@@ -895,6 +952,10 @@ pub fn spawn_device(
                     }
                 }
             }
+            if thread_closing.load(Ordering::Acquire) {
+                client.disconnect().await;
+                return;
+            }
             reoling::diag::masked(format_args!("NEGOTIATION device: logged in on [conn {}]", client.debug_id()));
             if legacy_cipher {
                 client.set_try_legacy();
@@ -914,7 +975,20 @@ pub fn spawn_device(
                 };
                 uid_probe = Some((said, started.elapsed()));
             }
-            let identity = client.identity().await;
+            // Once authenticated, an explicit shutdown can interrupt metadata reads
+            // safely, allowing the session to be released even during initialization.
+            let identity = tokio::select! {
+                biased;
+                _ = thread_notify.notified() => {
+                    client.disconnect().await;
+                    return;
+                }
+                identity = client.identity() => identity,
+            };
+            if thread_closing.load(Ordering::Acquire) {
+                client.disconnect().await;
+                return;
+            }
             if let Some((said, took)) = uid_probe {
                 let model = identity.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("device");
                 eprintln!("PROBE uid [{model}]: {said} in {took:.0?} on [conn {}]", client.debug_id());
@@ -936,13 +1010,21 @@ pub fn spawn_device(
             if let Some(channel_id) = reoling::settings_probe_channel() {
                 client.probe_settings(channel_id, &identity, &username).await;
             }
+            let on_demand = connection_policy.on_demand(identity.model.as_deref());
             let _ = tx.send(DeviceEvent::Connected(identity)).await;
             let _ = tx.send(DeviceEvent::EncodeProfiles(client.encode_profiles())).await;
             // Where the device is on its network, for the next start (a read; see `DeviceEvent::LanAddress`). Only
             // with a network to tie the address to, and not for an address already saved or rejected.
             let network = reoling::transport::lan_search::current_network().filter(|_| learn_address);
             if let (Some((uid, _, won_by)), Some(network)) = (raced, network) {
-                let reported = client.lan_address(std::time::Duration::from_secs(1)).await;
+                let reported = tokio::select! {
+                    biased;
+                    _ = thread_notify.notified() => {
+                        client.disconnect().await;
+                        return;
+                    }
+                    address = client.lan_address(std::time::Duration::from_secs(1)) => address,
+                };
                 let said = if reported.is_some() { "network address reported" } else { "no network address reported" };
                 reoling::diag::masked(format_args!("NEGOTIATION device: {said}"));
                 if let Some(ip) = reported.filter(|ip| Some(*ip) != saved) {
@@ -951,22 +1033,33 @@ pub fn spawn_device(
                         reoling::diag::masked(format_args!("NEGOTIATION device: reported address {said}"));
                         DeviceEvent::LanAddress { ip, network, confirmed }
                     };
-                    if won_by == Some(std::net::IpAddr::V4(ip)) {
-                        // The connection in use is to that address and the device there said who it is: that
-                        // holds even for an address rejected earlier.
-                        let _ = tx.send(learned(true)).await;
-                    } else if Some(ip) != rejected {
-                        // Not the connection in use: one of its own to that address says whether the device is
-                        // there, without holding this one up.
-                        let (tx, username, password) = (tx.clone(), username.clone(), password.clone());
-                        tokio::spawn(reoling::diag::with_device(async move {
-                            let confirmed = ReolinkClient::confirm_address(ip, &uid, &username, &password).await;
-                            let _ = tx.send(learned(confirmed)).await;
-                        }));
+                    match address_action(ip, won_by, rejected, on_demand) {
+                        AddressAction::SaveVerified => {
+                            // The connection itself verified this address.
+                            let _ = tx.send(learned(true)).await;
+                        }
+                        AddressAction::Probe => {
+                            // Confirm a different address on its own connection for automatic devices.
+                            let (tx, username, password) = (tx.clone(), username.clone(), password.clone());
+                            tokio::spawn(reoling::diag::with_device(async move {
+                                let confirmed = ReolinkClient::confirm_address(ip, &uid, &username, &password).await;
+                                let _ = tx.send(learned(confirmed)).await;
+                            }));
+                        }
+                        AddressAction::Ignore => {
+                            if on_demand && Some(ip) != rejected {
+                                reoling::diag::masked(format_args!("NEGOTIATION device: extra address probe skipped for on-demand connection"));
+                            }
+                        }
                     }
                 }
             }
 
+            if thread_closing.load(Ordering::Acquire) {
+                client.disconnect().await;
+                return;
+            }
+            let _ = tx.send(DeviceEvent::Initialized).await;
             serve(
                 client,
                 command_rx,
@@ -980,12 +1073,14 @@ pub fn spawn_device(
                 legacy_cipher,
                 trial_epoch,
                 carried,
+                thread_closing,
+                thread_notify,
             )
             .await;
         }));
     });
 
-    DeviceLink { events: rx, commands, playback_gen }
+    DeviceLink { events: rx, commands, playback_gen, downloads: RefCell::default(), closing, shutdown_notify }
 }
 
 /// Runs `trial` while the commands keep coming in; every command but
@@ -1091,6 +1186,8 @@ async fn serve(
     legacy_cipher: bool,
     trial_epoch: reoling::TrialGate,
     carried: Carried,
+    shutdown_requested: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 ) {
     let (mut deferred, mut late) = carried.into_commands_at(&mut command_rx, std::time::Instant::now());
     let mut frames: Option<tokio_stream::wrappers::ReceiverStream<reoling::Result<VideoFrame>>> =
@@ -1171,7 +1268,12 @@ async fn serve(
                     channel = wanted;
                     sink = None;
                     announced = false;
-                    match client.start_video(channel, profile).await {
+                    let preview = tokio::select! {
+                        biased;
+                        _ = shutdown_notify.notified() => break,
+                        result = client.start_video(channel, profile) => result,
+                    };
+                    match preview {
                         Ok(f) => frames = Some(f),
                         Err(e) => {
                             if let reoling::Error::StreamRefused { code, .. } = &e {
@@ -1361,7 +1463,11 @@ async fn serve(
                         sink = None;
                         announced = false;
                     }
-                    driver.command(command, &mut client, &tx).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_notify.notified() => break,
+                        _ = driver.command(command, &mut client, &tx) => {}
+                    }
                 }
                 Some(Command::Stop) => {
                     if frames.take().is_some() {
@@ -1381,7 +1487,11 @@ async fn serve(
             },
             // Live sound only: a playback's audio travels with its
             // video (`driver.units()`) into the replay sink.
-            Some(frame) = audio.recv() => audio_out.push(&frame),
+            Some(frame) = audio.recv() => {
+                if !shutdown_requested.load(Ordering::Acquire) {
+                    audio_out.push(&frame);
+                }
+            },
             Some(update) = channel_updates.recv() => {
                 let event = match update {
                     DeviceUpdate::Channels(channels) => {
@@ -1449,11 +1559,19 @@ async fn serve(
                 }
             } => match frame {
                 Some(Ok(frame)) => {
+                    if shutdown_requested.load(Ordering::Acquire) {
+                        break;
+                    }
                     let live = LiveStream { frames: &mut frames, sink: &mut sink, announced: &mut announced };
                     let next = on_live_frame(&frame, channel, live, &sink_request_tx, &tx, || {
                         client.stop_video(channel)
                     });
-                    match next.await {
+                    let next = tokio::select! {
+                        biased;
+                        _ = shutdown_notify.notified() => AfterFrame::End,
+                        next = next => next,
+                    };
+                    match next {
                         AfterFrame::Shown | AfterFrame::Stopped => {}
                         AfterFrame::End => break,
                     }
@@ -1470,7 +1588,13 @@ async fn serve(
                     Some(units) => units.next().await,
                     None => std::future::pending().await,
                 }
-            } => driver.on_unit(item, &tx).await,
+            } => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_notify.notified() => break,
+                    _ = driver.on_unit(item, &tx) => {}
+                }
+            },
             unit = async {
                 match download.as_mut() {
                     Some(job) => job.next_unit().await,
@@ -1543,7 +1667,7 @@ pub(crate) mod tests {
     use reoling::{ReolinkClient, StreamProfile, VideoFrame, VideoType};
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::UdpSocket;
@@ -1717,6 +1841,39 @@ pub(crate) mod tests {
         (ReolinkClient::from_connection(connection, PLAIN), device)
     }
 
+    async fn client_and_device_with_disconnect_witness() -> (ReolinkClient, BcConnection, tokio::sync::mpsc::UnboundedReceiver<(i32, i32)>, tokio::task::JoinHandle<()>) {
+        use reoling::protocol::bcudp::{codec::read_bcudp, model::BcUdp, xml::UdpXml};
+        let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let device_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        let device_addr = device_socket.local_addr().unwrap();
+        let (witness, notices) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+                if from == client_addr {
+                    if let Ok(Some((BcUdp::Discovery(disc), _))) = read_bcudp(&buf[..n]) {
+                        if let UdpXml::C2dDisc(notice) = disc.payload {
+                            let _ = witness.send((notice.cid, notice.did));
+                        }
+                    }
+                    relay.send_to(&buf[..n], device_addr).await.unwrap();
+                } else if from == device_addr {
+                    relay.send_to(&buf[..n], client_addr).await.unwrap();
+                }
+            }
+        });
+        let peer = |local_connection_id, remote_connection_id| PeerHandle {
+            addr: relay_addr, local_connection_id, remote_connection_id, nonce: None, is_direct: false,
+        };
+        let client = ReolinkClient::from_connection(BcConnection::new(client_socket, peer(1, 2)), PLAIN);
+        let device = BcConnection::new(device_socket, peer(2, 1));
+        (client, device, notices, proxy)
+    }
+
     /// A message of the device's under the number of `request`, code 200.
     fn device_message(request: &BcMeta, extension: Option<Vec<u8>>, payload: Option<Vec<u8>>) -> Bc {
         let meta = BcMeta { response_code: 200, class: 0x0000, ..request.clone() };
@@ -1797,7 +1954,7 @@ pub(crate) mod tests {
         let (replays, out) = (replay_requests, audio_out);
         let (epoch, carried) = (reoling::TrialGate::default(), Carried::default());
         let connection =
-            serve(client, command_rx, tx, updates, audio, gen, requests, replays, out, false, epoch, carried);
+            serve(client, command_rx, tx, updates, audio, gen, requests, replays, out, false, epoch, carried, Arc::new(AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
         tokio::pin!(connection);
         let script = async {
             // Play: the stream's first frame is H.265, which this system
@@ -1830,6 +1987,47 @@ pub(crate) mod tests {
         soon(device, "end of the device").await.expect("the device");
         assert!(heard(&events).is_empty());
         window.join().expect("the window's thread");
+    }
+
+    #[tokio::test]
+    async fn shutdown_disconnects_even_when_the_live_sink_request_is_unanswered() {
+        let (requests, mut incoming) = tokio::sync::mpsc::channel::<SinkRequest>(1);
+        let (replays, _replay_incoming) = tokio::sync::mpsc::channel(1);
+        let (mut client, device, mut disconnects, relay) = client_and_device_with_disconnect_witness().await;
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let device = tokio::spawn(h265_camera(device, asked_tx));
+        let updates = client.take_channel_updates().unwrap();
+        let audio = client.take_audio().unwrap();
+        let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, events) = async_channel::unbounded();
+        let gen = Arc::new(AtomicU64::new(0));
+        let link = DeviceLink {
+            events, commands, playback_gen: Arc::clone(&gen), downloads: RefCell::default(),
+            closing: Arc::new(AtomicBool::new(false)), shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+        let connection = serve(
+            client, command_rx, tx, updates, audio, gen, requests, replays,
+            Arc::new(AudioOutput::new(1.0)), false, reoling::TrialGate::default(), Carried::default(),
+            Arc::clone(&link.closing), Arc::clone(&link.shutdown_notify),
+        );
+        tokio::pin!(connection);
+        link.play(CHANNEL, StreamProfile::Sub);
+        let (_codec, reply) = tokio::select! {
+            () = &mut connection => panic!("connection ended before requesting a sink"),
+            request = soon(incoming.recv(), "sink request") => request.unwrap(),
+        };
+        // Simulate a window closing before GTK answers the sink request.
+        link.shutdown();
+        tokio::time::timeout(crate::ui::main_window::DISCONNECT_GRACE, async {
+            connection.await;
+            assert_eq!(disconnects.recv().await, Some((1, 2)), "the relay got the actual session disconnect");
+        }).await.expect("disconnect must fit the window's close grace period");
+        assert!(reply.is_closed());
+        assert_eq!(soon(asked.recv(), "preview").await.unwrap().msg_id, MSG_ID_VIDEO);
+        assert_eq!(soon(asked.recv(), "logout").await.unwrap().msg_id, MSG_ID_LOGOUT);
+        soon(device, "device to finish").await.unwrap();
+        assert!(disconnects.try_recv().is_err(), "one disconnect for one session");
+        relay.abort();
     }
 
     /// A device that refuses every Preview, holding back its answer to the
@@ -1866,7 +2064,58 @@ pub(crate) mod tests {
     pub(crate) fn listened() -> (DeviceLink, Commands) {
         let (commands, sent) = tokio::sync::mpsc::unbounded_channel();
         let (_, events) = async_channel::unbounded();
-        (DeviceLink { events, commands, playback_gen: Arc::new(AtomicU64::new(0)) }, Commands(sent))
+        (DeviceLink { events, commands, playback_gen: Arc::new(AtomicU64::new(0)), downloads: RefCell::default(), closing: Arc::new(AtomicBool::new(false)), shutdown_notify: Arc::new(tokio::sync::Notify::new()) }, Commands(sent))
+    }
+
+    #[test]
+    fn only_automatic_sessions_probe_unverified_reported_addresses() {
+        use super::{address_action, AddressAction};
+        use crate::ui::device_store::Device;
+        let ip = "192.0.2.10".parse::<std::net::Ipv4Addr>().unwrap();
+        let other = "192.0.2.11".parse::<std::net::IpAddr>().unwrap();
+        let mut device = Device::new(super::ConnectTarget::Uid("test".into()));
+        let fresh_battery = device.connection_policy().on_demand(Some("Reolink Solar Floodlight Cam"));
+        assert_eq!(address_action(ip, Some(other), None, fresh_battery), AddressAction::Ignore);
+        assert_eq!(address_action(ip, Some(ip.into()), None, fresh_battery), AddressAction::SaveVerified);
+        device.on_demand = Some(false);
+        let automatic = device.connection_policy().on_demand(Some("Reolink Solar Floodlight Cam"));
+        assert_eq!(address_action(ip, Some(other), None, automatic), AddressAction::Probe);
+        assert_eq!(address_action(ip, Some(other), Some(ip), automatic), AddressAction::Ignore);
+        assert_eq!(address_action(ip, Some(ip.into()), Some(ip), automatic), AddressAction::SaveVerified);
+        device.on_demand = None;
+        let wired = device.connection_policy().on_demand(Some("E1 Outdoor PoE"));
+        assert_eq!(address_action(ip, Some(other), None, wired), AddressAction::Probe);
+    }
+
+    #[test]
+    fn outstanding_downloads_are_counted_until_their_own_completion() {
+        let (link, mut commands) = listened();
+        let at = reoling::CivilTime::new(2026, 12, 28, 0, 0, 0);
+        let request = |session| super::DownloadRequest {
+            session, channel: 0, day: at, start: at, duration: Some(30),
+            stream: reoling::RecordStream::Sub, dir: std::env::temp_dir(), device: "camera".into(), camera: "camera".into(),
+        };
+        assert!(!link.has_download());
+        link.download(request(1));
+        link.download_finished(99); // Unrelated completion must not release session 1.
+        assert!(link.has_download());
+        link.download(request(2));
+        link.download(request(2));
+        for expected in [1, 2, 2] {
+            let Command::Download(sent) = commands.0.try_recv().unwrap() else { panic!("download request") };
+            assert_eq!(sent, request(expected));
+        }
+        assert!(commands.0.try_recv().is_err());
+        link.download_finished(1);
+        link.download_finished(1); // Duplicate completion while session 2 still runs.
+        assert!(link.has_download());
+        link.download_finished(2);
+        assert!(link.has_download(), "the second request of session 2 is still running");
+        link.download_finished(2);
+        assert!(!link.has_download());
+        drop(commands);
+        link.download(request(3));
+        assert!(!link.has_download(), "a rejected command cannot keep a dead connection busy");
     }
 
     /// What a `listened` link was told.
@@ -1920,9 +2169,9 @@ pub(crate) mod tests {
             let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
             let (tx, events) = async_channel::unbounded();
             let (gen, out) = (Arc::new(AtomicU64::new(0)), Arc::new(AudioOutput::new(1.0)));
-            let link = DeviceLink { events, commands, playback_gen: Arc::clone(&gen) };
+            let link = DeviceLink { events, commands, playback_gen: Arc::clone(&gen), downloads: RefCell::default(), closing: Arc::new(AtomicBool::new(false)), shutdown_notify: Arc::new(tokio::sync::Notify::new()) };
             let connection = Box::pin(serve(
-                client, command_rx, tx, updates, audio, gen, requests, replays, out, legacy_cipher, epoch, carried,
+                client, command_rx, tx, updates, audio, gen, requests, replays, out, legacy_cipher, epoch, carried, Arc::clone(&link.closing), Arc::clone(&link.shutdown_notify),
             ));
             Self { link, asked, connection, device, go, _sinks: (incoming, replay_incoming) }
         }
@@ -1931,7 +2180,7 @@ pub(crate) mod tests {
         /// sends `Shutdown` as the window's does.
         pub(crate) fn window_link(&self) -> DeviceLink {
             let (events, commands) = (self.link.events.clone(), self.link.commands.clone());
-            DeviceLink { events, commands, playback_gen: Arc::clone(&self.link.playback_gen) }
+            DeviceLink { events, commands, playback_gen: Arc::clone(&self.link.playback_gen), downloads: RefCell::default(), closing: Arc::clone(&self.link.closing), shutdown_notify: Arc::clone(&self.link.shutdown_notify) }
         }
 
         /// The device's next request, the connection running meanwhile.
@@ -1951,6 +2200,15 @@ pub(crate) mod tests {
             soon(&mut self.device, "end of the device").await.expect("the device");
             std::iter::from_fn(|| self.asked.try_recv().ok()).map(|meta| meta.msg_id).collect()
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_unanswered_live_preview() {
+        let mut bench = Bench::new(reoling::TrialGate::default(), false, false, Carried::default()).await;
+        bench.link.play(CHANNEL, StreamProfile::Sub);
+        assert_eq!(bench.next_request().await.msg_id, MSG_ID_VIDEO);
+        bench.link.shutdown();
+        assert_eq!(bench.end_within(crate::ui::main_window::DISCONNECT_GRACE).await, [MSG_ID_LOGOUT]);
     }
 
     /// The window cancels a trial whose command the connection has not read yet, the first one or the one after
@@ -2189,6 +2447,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 false,
+                super::ConnectionPolicy::default(),
                 requests,
                 replay_requests,
                 Arc::new(AudioOutput::new(1.0)),

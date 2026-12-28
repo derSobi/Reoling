@@ -18,6 +18,7 @@ use std::rc::Rc;
 pub enum Status {
     Connecting,
     Connected,
+    OnDemand,
     /// Could not connect (or the connection dropped); the reason is the
     /// tooltip.
     Failed(String),
@@ -36,6 +37,7 @@ pub struct Handlers {
     /// "Device settings…" in the card's menu.
     pub on_settings: Box<dyn Fn(&str)>,
     pub on_relogin: Box<dyn Fn(&str)>,
+    pub on_toggle_on_demand: Box<dyn Fn(&str)>,
     pub on_remove: Box<dyn Fn(&str)>,
     /// "Try other live view requests…" in the card's menu.
     pub on_trial: Box<dyn Fn(&str)>,
@@ -49,6 +51,7 @@ struct Card {
     /// The menu's "Device settings…" entry, sensitive only while the
     /// device is connected.
     settings: Button,
+    on_demand: Button,
     /// The menu's "Try other live view requests…" entry: shown while the
     /// diagnostic log is on, sensitive after the device refused live view.
     trial: Button,
@@ -98,6 +101,10 @@ const DOT_CSS: &str = ".status-connected { color: @theme_selected_bg_color; } \
                        popover.card-menu button, popover.card-menu button label { color: @theme_fg_color; } \
                        popover.card-menu button:disabled, popover.card-menu button:disabled label \
                        { color: @insensitive_fg_color; }";
+
+fn on_demand_label(enabled: bool) -> &'static str {
+    if enabled { "Battery powered: On" } else { "Battery powered: Off" }
+}
 
 impl Sidebar {
     pub fn new(handlers: Handlers) -> Rc<Self> {
@@ -185,6 +192,9 @@ impl Sidebar {
         let menu_box = GtkBox::new(Orientation::Vertical, 2);
         let settings = Button::with_label("Device settings…");
         let relogin = Button::with_label("Change login…");
+        let on_demand = Button::with_label(on_demand_label(device.connect_on_demand()));
+        on_demand.add_css_class("flat");
+        on_demand.set_tooltip_text(Some("Enable for battery-powered cameras to connect only while using the device"));
         let remove = Button::with_label("Remove device");
         let trial = Button::with_label("Try other live view requests…");
         trial.add_css_class("flat");
@@ -201,6 +211,7 @@ impl Sidebar {
         remove.add_css_class("flat");
         menu_box.append(&settings);
         menu_box.append(&relogin);
+        menu_box.append(&on_demand);
         menu_box.append(&trial);
         menu_box.append(&remove);
         popover.set_child(Some(&menu_box));
@@ -273,6 +284,15 @@ impl Sidebar {
         let key = device.key.clone();
         let weak = Rc::downgrade(self);
         let pop = popover.clone();
+        on_demand.connect_clicked(move |_| {
+            pop.popdown();
+            if let Some(s) = weak.upgrade() {
+                (s.handlers.on_toggle_on_demand)(&key);
+            }
+        });
+        let key = device.key.clone();
+        let weak = Rc::downgrade(self);
+        let pop = popover.clone();
         trial.connect_clicked(move |_| {
             pop.popdown();
             if let Some(s) = weak.upgrade() {
@@ -295,6 +315,7 @@ impl Sidebar {
                 dot,
                 status,
                 settings,
+                on_demand,
                 trial,
                 unfold,
                 channel_list,
@@ -302,7 +323,8 @@ impl Sidebar {
                 current,
             },
         );
-        self.set_status(&device.key, &Status::Failed("Not connected yet".to_string()));
+        let status = if device.connect_on_demand() { Status::OnDemand } else { Status::Failed("Not connected yet".to_string()) };
+        self.set_status(&device.key, &status);
     }
 
     pub fn remove_device(&self, key: &str) {
@@ -349,12 +371,19 @@ impl Sidebar {
         }
     }
 
+    pub fn set_on_demand(&self, key: &str, enabled: bool) {
+        if let Some(card) = self.cards.borrow().get(key) {
+            card.on_demand.set_label(on_demand_label(enabled));
+        }
+    }
+
     pub fn set_status(&self, key: &str, status: &Status) {
         let cards = self.cards.borrow();
         let Some(card) = cards.get(key) else { return };
         let (connected, text, tooltip) = match status {
             Status::Connecting => (false, "Connecting…", None),
             Status::Connected => (true, "Connected", None),
+            Status::OnDemand => (false, "Battery powered", Some("Click to connect")),
             Status::Failed(reason) => (false, "Not connected", Some(reason.as_str())),
             Status::LoginNeeded(reason) => (false, "Login required", Some(reason.as_str())),
         };

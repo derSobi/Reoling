@@ -396,7 +396,9 @@ impl BcConnection {
                     },
                 ),
             });
-            let _ = socket.send_to(&write_bcudp(&msg), peer.addr).await;
+            let sent = socket.send_to(&write_bcudp(&msg), peer.addr).await;
+            let outcome = if sent.is_ok() { "sent" } else { "send failed" };
+            crate::diag::masked(format_args!("UDP disconnect: C2D_DISC {outcome}"));
         }
     }
 
@@ -1502,28 +1504,31 @@ mod tests {
     /// to stop).
     #[tokio::test]
     async fn disconnect_sends_c2d_disc_to_the_peer() {
-        let socket_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let peer_stub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = peer_stub.local_addr().unwrap();
+        for is_direct in [true, false] {
+            let socket_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let peer_stub = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer_stub.local_addr().unwrap();
 
-        let conn_a = BcConnection::new(
-            socket_a,
-            PeerHandle { addr: peer_addr, local_connection_id: 5, remote_connection_id: 9, nonce: None, is_direct: true },
-        );
+            let conn_a = BcConnection::new(
+                socket_a,
+                PeerHandle { addr: peer_addr, local_connection_id: 5, remote_connection_id: 9, nonce: None, is_direct },
+            );
+            conn_a.disconnect().await;
 
-        conn_a.disconnect().await;
-
-        let mut buf = [0u8; 2048];
-        let (n, _from) =
-            tokio::time::timeout(Duration::from_secs(1), peer_stub.recv_from(&mut buf)).await.unwrap().unwrap();
-        let (BcUdp::Discovery(disc), _) = read_bcudp(&buf[..n]).unwrap().unwrap() else {
-            panic!("expected a discovery packet");
-        };
-        let crate::protocol::bcudp::xml::UdpXml::C2dDisc(c2d_disc) = disc.payload else {
-            panic!("expected C2D_DISC");
-        };
-        assert_eq!(c2d_disc.cid, 5);
-        assert_eq!(c2d_disc.did, 9);
+            let mut buf = [0u8; 2048];
+            let c2d_disc = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let (n, _) = peer_stub.recv_from(&mut buf).await.unwrap();
+                    if let Some((BcUdp::Discovery(disc), _)) = read_bcudp(&buf[..n]).unwrap() {
+                        if let crate::protocol::bcudp::xml::UdpXml::C2dDisc(notice) = disc.payload {
+                            break notice;
+                        }
+                    }
+                }
+            }).await.unwrap();
+            assert_eq!(c2d_disc.cid, 5);
+            assert_eq!(c2d_disc.did, 9);
+        }
     }
 
     #[test]
