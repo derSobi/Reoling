@@ -5,6 +5,49 @@ use crate::ui::bridge::ConnectTarget;
 use gtk4::glib::{self, KeyFile, KeyFileFlags};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use reoling::{BatteryCharge, BatteryStatus};
+
+/// User override plus the last verified battery-model classification.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConnectionPolicy {
+    override_on_demand: Option<bool>,
+    remembered_battery: bool,
+}
+
+impl ConnectionPolicy {
+    pub(crate) fn on_demand(self, reported_model: Option<&str>) -> bool {
+        self.override_on_demand.unwrap_or_else(|| self.has_tested_battery(reported_model))
+    }
+
+    /// Only request and display battery telemetry when battery mode is enabled
+    /// on the model that has been verified to support these commands.
+    pub(crate) fn battery_readout_enabled(self, reported_model: Option<&str>) -> bool {
+        self.on_demand(reported_model) && self.has_tested_battery(reported_model)
+    }
+
+    pub(crate) fn has_tested_battery(self, reported_model: Option<&str>) -> bool {
+        reported_model.filter(|model| !model.trim().is_empty())
+            .map_or(self.remembered_battery, Device::tested_battery_model)
+    }
+}
+
+/// Cached camera report, including when the app actually received it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryReading {
+    pub status: BatteryStatus,
+    pub observed_at: i64,
+}
+
+impl BatteryReading {
+    fn from_saved(percent: &str, charge: &str, observed_at: &str) -> Option<Self> {
+        let percent: u8 = percent.parse().ok()?;
+        let observed_at: i64 = observed_at.parse().ok()?;
+        if percent > 100 || observed_at <= 0 || glib::DateTime::from_unix_local(observed_at).is_err() {
+            return None;
+        }
+        Some(Self { status: BatteryStatus { percent, charge: BatteryCharge::from_reported(charge) }, observed_at })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Device {
@@ -25,6 +68,11 @@ pub struct Device {
     pub presets: Vec<reoling::PtzPreset>,
     /// The device's own model string, as it reported it this run.
     pub model: String,
+    /// The model saved solely to decide whether to connect on startup.
+    pub(crate) remembered_model: String,
+    /// User preference; absent means choose from the reported model.
+    pub on_demand: Option<bool>,
+    pub battery: Option<BatteryReading>,
     /// The encoder values the device allows, from its login reply this run.
     pub encode_profiles: Vec<reoling::encoding::EncodeProfile>,
     /// Where a device added by UID is on its network, as it reported itself, once a connection to that address
@@ -55,11 +103,78 @@ impl Device {
             abilities: Default::default(),
             presets: Vec::new(),
             model: String::new(),
+            remembered_model: String::new(),
+            on_demand: None,
+            battery: None,
             encode_profiles: Vec::new(),
             lan_ip: None,
             lan_network: None,
             lan_rejected: None,
         }
+    }
+
+    /// Automatic on-demand mode is intentionally limited to the model verified on hardware.
+    /// Other cameras (including other battery models) can opt in through their card menu.
+    pub fn connect_on_demand(&self) -> bool {
+        self.connection_policy().on_demand(None)
+    }
+
+    pub(crate) fn connection_policy(&self) -> ConnectionPolicy {
+        ConnectionPolicy { override_on_demand: self.on_demand, remembered_battery: Self::tested_battery_model(&self.remembered_model) }
+    }
+
+    pub fn tested_battery_model(model: &str) -> bool {
+        let model = model.trim().to_ascii_lowercase();
+        matches!(model.as_str(), "reolink solar floodlight cam" | "solar floodlight cam")
+    }
+
+    /// Remember the reported model solely for the next startup policy. A missing
+    /// version reply must not erase previously confirmed information.
+    pub fn remember_model(&mut self) {
+        if !self.model.is_empty() {
+            if Self::tested_battery_model(&self.model) {
+                self.remembered_model.clone_from(&self.model);
+            } else {
+                self.remembered_model.clear();
+            }
+        }
+    }
+
+    /// Apply the device's reported identity, preserving a known battery model
+    /// when a later version reply supplies only a name.
+    pub fn apply_identity(&mut self, name: &str, model: &str) {
+        if !model.is_empty() {
+            self.model = model.to_string();
+            self.remember_model();
+            if !Self::tested_battery_model(&self.model) {
+                self.battery = None;
+            }
+        }
+        if !name.is_empty() {
+            self.name = name.to_string();
+        }
+        if !name.is_empty() || !model.is_empty() {
+            let effective_model = if model.is_empty() { &self.remembered_model } else { model };
+            self.multi_channel = !Self::tested_battery_model(effective_model) && reoling::looks_multi_channel(name, model);
+        }
+    }
+
+    /// The saved reading is retained when battery mode is turned off so it
+    /// can be shown again if the user re-enables the feature.
+    pub fn visible_battery(&self) -> Option<BatteryReading> {
+        if self.multi_channel || !self.connection_policy().battery_readout_enabled(None) {
+            return None;
+        }
+        self.battery
+    }
+
+    pub fn record_battery(&mut self, status: BatteryStatus, observed_at: i64) -> Option<BatteryReading> {
+        if self.multi_channel || !self.connection_policy().battery_readout_enabled(None) || status.percent > 100 || observed_at <= 0 {
+            return None;
+        }
+        let reading = BatteryReading { status, observed_at };
+        self.battery = Some(reading);
+        Some(reading)
     }
 
     /// Takes the address the device reported for itself, with this machine on `network`. Confirmed (the device
@@ -138,6 +253,11 @@ fn devices_from(file: &KeyFile) -> (Vec<Device>, Option<String>) {
             abilities: Default::default(),
             presets: Vec::new(),
             model: String::new(),
+            remembered_model: get("model").unwrap_or_default(),
+            on_demand: file.boolean(&group, "on_demand").ok(),
+            battery: get("model").filter(|model| Device::tested_battery_model(model)).and_then(|_| {
+                BatteryReading::from_saved(&get("battery_percent")?, &get("battery_charge").unwrap_or_default(), &get("battery_read_at")?)
+            }),
             encode_profiles: Vec::new(),
             lan_ip: get("lan_ip").and_then(|s| s.parse().ok()),
             lan_network: get("lan_network").and_then(|s| s.parse().ok()),
@@ -177,6 +297,17 @@ fn key_file_of(devices: &[Device], last_device: Option<&str>) -> KeyFile {
         file.set_string(&group, "username", &d.username);
         file.set_string(&group, "channel", &d.channel.to_string());
         file.set_string(&group, "multi_channel", &d.multi_channel.to_string());
+        if !d.remembered_model.is_empty() {
+            file.set_string(&group, "model", &d.remembered_model);
+        }
+        if let Some(on_demand) = d.on_demand {
+            file.set_boolean(&group, "on_demand", on_demand);
+        }
+        if let Some(reading) = d.battery {
+            file.set_string(&group, "battery_percent", &reading.status.percent.to_string());
+            file.set_string(&group, "battery_charge", reading.status.charge.as_str());
+            file.set_string(&group, "battery_read_at", &reading.observed_at.to_string());
+        }
         // Only a device added by UID has an address that was learned.
         if matches!(d.target, ConnectTarget::Uid(_)) {
             let learned = [("lan_ip", d.lan_ip), ("lan_network", d.lan_network), ("lan_rejected", d.lan_rejected)];
@@ -203,6 +334,85 @@ mod tests {
         let file = KeyFile::new();
         file.load_from_data(&text, KeyFileFlags::NONE).unwrap();
         devices_from(&file).0
+    }
+
+    #[test]
+    fn on_demand_preference_survives_saving_and_old_devices_default_to_automatic() {
+        let file = KeyFile::new();
+        file.load_from_data("[device battery]\nuid=9527000EXAMPLE01\non_demand=true\n[device wired]\nuid=9527000EXAMPLE02\n[device override]\nuid=9527000EXAMPLE03\nmodel=Reolink Solar Floodlight Cam\non_demand=false\n", KeyFileFlags::NONE).unwrap();
+        let (devices, _) = devices_from(&file);
+        let saved = key_file_of(&devices, None);
+        assert!(saved.boolean("device battery", "on_demand").unwrap());
+        assert!(saved.boolean("device wired", "on_demand").is_err());
+        assert!(!saved.boolean("device override", "on_demand").unwrap());
+        let restored = reloaded(&devices);
+        let by_key = |key| restored.iter().find(|device| device.key == key).unwrap();
+        assert!(by_key("battery").connect_on_demand());
+        assert!(!by_key("wired").connect_on_demand());
+        assert!(!by_key("override").connect_on_demand());
+    }
+
+    #[test]
+    fn battery_model_is_remembered_and_a_manual_override_wins() {
+        let mut camera = uid_device();
+        camera.apply_identity("Garden Hub", "Reolink Solar Floodlight Cam");
+        assert!(camera.connect_on_demand());
+        assert!(!camera.multi_channel, "a user-assigned name must not turn a standalone battery camera into a hub");
+        let mut restored = reloaded(&[camera.clone()]).remove(0);
+        assert!(restored.connect_on_demand());
+        assert!(restored.model.is_empty(), "startup must not restore a stale runtime identity");
+        restored.apply_identity("Garden Hub", "");
+        assert!(restored.connect_on_demand(), "a missing version reply must not erase battery detection");
+        assert!(!restored.multi_channel, "recording readiness must not wait for a standalone camera's channel list");
+        camera.on_demand = Some(false);
+        assert!(!reloaded(&[camera])[0].connect_on_demand());
+        let mut wired = uid_device();
+        wired.name = "Battery camera".into();
+        wired.model = "E1 Outdoor PoE".into();
+        wired.remember_model();
+        assert!(!wired.connect_on_demand());
+        for untested in ["Argus 3 Pro", "Reolink Duo 2 Battery", "Solar Floodlight Cam Pro", "Reolink Home Hub"] {
+            wired.model = untested.into();
+            wired.remember_model();
+            assert!(!wired.connect_on_demand(), "untested model {untested}");
+        }
+        wired.on_demand = Some(true);
+        assert!(reloaded(&[wired])[0].connect_on_demand());
+    }
+
+    #[test]
+    fn battery_reading_persists_with_timestamp_and_is_removed_for_a_different_model() {
+        let mut camera = uid_device();
+        camera.apply_identity("Garden", "Reolink Solar Floodlight Cam");
+        let reading = BatteryReading { status: BatteryStatus { percent: 73, charge: BatteryCharge::Charging }, observed_at: 1_767_000_123 };
+        assert_eq!(camera.record_battery(reading.status, reading.observed_at), Some(reading));
+        camera.on_demand = Some(false);
+        let mut stored = reloaded(&[camera]).remove(0);
+        assert_eq!(stored.battery, Some(reading));
+        assert_eq!(stored.visible_battery(), None);
+        assert!(stored.connection_policy().has_tested_battery(None));
+        assert!(!stored.connect_on_demand());
+        let late = BatteryStatus { percent: 12, charge: BatteryCharge::Discharging };
+        assert_eq!(stored.record_battery(late, reading.observed_at + 1), None);
+        assert_eq!(stored.battery, Some(reading), "a late push must not restore the disabled readout");
+        stored.on_demand = Some(true);
+        assert_eq!(stored.visible_battery(), Some(reading));
+        assert_eq!(stored.record_battery(late, reading.observed_at + 1).unwrap().status, late);
+        assert_eq!(stored.visible_battery().unwrap().status, late);
+        stored.apply_identity("Garden", "E1 Outdoor PoE");
+        assert_eq!(stored.battery, None);
+        assert!(!stored.connection_policy().has_tested_battery(None));
+        assert_eq!(stored.record_battery(reading.status, reading.observed_at), None);
+        assert_eq!(stored.visible_battery(), None);
+    }
+
+    #[test]
+    fn invalid_or_unrelated_cached_battery_readings_are_ignored() {
+        let file = KeyFile::new();
+        file.load_from_data("[device bad-percent]\nuid=a\nmodel=Solar Floodlight Cam\nbattery_percent=101\nbattery_read_at=1767000123\n[device missing-time]\nuid=b\nmodel=Solar Floodlight Cam\nbattery_percent=90\n[device wired]\nuid=c\nmodel=E1 Outdoor PoE\nbattery_percent=90\nbattery_read_at=1767000123\n[device old]\nuid=d\nmodel=Solar Floodlight Cam\n", KeyFileFlags::NONE).unwrap();
+        let devices = devices_from(&file).0;
+        assert_eq!(devices.len(), 4);
+        assert!(devices.iter().all(|device| device.battery.is_none()));
     }
 
     #[test]
