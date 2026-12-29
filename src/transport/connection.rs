@@ -1,5 +1,5 @@
 use crate::protocol::bc::codec::{read_bc, write_bc};
-use crate::protocol::bc::model::Bc;
+use crate::protocol::bc::model::{Bc, BcBody, BcMeta, ModernMsg, MSG_ID_UDP_HEARTBEAT};
 use crate::protocol::bcudp::codec::{read_bcudp, write_bcudp};
 use crate::protocol::bcudp::model::{BcUdp, UdpAck, UdpData};
 use crate::protocol::crypto::EncryptionProtocol;
@@ -304,7 +304,9 @@ pub struct BcConnection {
     // stream — see `read_bc`'s own doc comment for why this matters for
     // decryption of the chunks that follow.
     bin_mode: HashSet<u16>,
-    /// When `recv_bc` last returned a message, whichever reader asked (or
+    // A received heartbeat whose reply was not yet sent, including after cancellation.
+    pending_heartbeat: Option<Bc>,
+    /// When `recv_bc` last received a message, whichever reader asked (or
     /// when the connection was made). BCUDP acks and discovery packets
     /// leave it alone. See `last_received`.
     last_received: tokio::time::Instant,
@@ -330,6 +332,7 @@ impl BcConnection {
             socket: Socket::Udp { socket, peer, send_state, rx, rx_task, replay_buffering },
             reassembly: Vec::new(),
             bin_mode: HashSet::new(),
+            pending_heartbeat: None,
             last_received: tokio::time::Instant::now(),
         }
     }
@@ -440,6 +443,7 @@ impl BcConnection {
             socket: Socket::Tcp { stream },
             reassembly: Vec::new(),
             bin_mode: HashSet::new(),
+            pending_heartbeat: None,
             last_received: tokio::time::Instant::now(),
         }
     }
@@ -489,6 +493,11 @@ impl BcConnection {
         // request that asked for it, and in our captures nothing goes out
         // again under such a number.
         self.bin_mode.remove(&bc.meta.msg_num);
+        self.send_bc_wire(bc, enc).await
+    }
+
+    /// Sends an already-numbered BC message without changing receive-side binary state.
+    async fn send_bc_wire(&mut self, bc: &Bc, enc: &EncryptionProtocol) -> crate::Result<()> {
         let bytes = write_bc(bc, enc);
         match &mut self.socket {
             Socket::Udp { socket, peer, send_state, .. } => {
@@ -522,18 +531,42 @@ impl BcConnection {
     }
 
     pub async fn recv_bc(&mut self, enc: &EncryptionProtocol) -> crate::Result<Bc> {
-        // A message already fully reassembled from a previous call?
-        if let Some((bc, used)) = read_bc(&self.reassembly, enc, &mut self.bin_mode)? {
-            self.reassembly.drain(..used);
+        let deadline = tokio::time::Instant::now() + RECV_TIMEOUT;
+        if self.pending_heartbeat.is_none() {
+            // A message already fully reassembled from a previous call?
+            let bc = if let Some((bc, used)) = read_bc(&self.reassembly, enc, &mut self.bin_mode)? {
+                self.reassembly.drain(..used);
+                bc
+            } else {
+                tokio::time::timeout_at(deadline, self.recv_bc_loop(enc))
+                    .await
+                    .map_err(|_| Error::ReplyTimeout)??
+            };
             self.last_received = tokio::time::Instant::now();
-            return Ok(bc);
+            if !matches!(self.socket, Socket::Udp { .. })
+                || bc.meta.msg_id != MSG_ID_UDP_HEARTBEAT
+                || bc.meta.class != 0x0000
+                || bc.meta.response_code != 200
+                || !matches!(&bc.body, BcBody::Modern(ModernMsg { extension_xml: None, payload: None }))
+            {
+                return Ok(bc);
+            }
+            // Keep it until the response is sent, even if another operation cancels this read.
+            self.pending_heartbeat = Some(bc);
         }
-
-        let bc = tokio::time::timeout(RECV_TIMEOUT, self.recv_bc_loop(enc))
+        let heartbeat = self.pending_heartbeat.as_ref().expect("pending heartbeat");
+        let reply = Bc {
+            meta: BcMeta { response_code: 200, class: 0x6414, ..heartbeat.meta.clone() },
+            body: BcBody::Modern(ModernMsg { extension_xml: None, payload: None }),
+        };
+        // This message number belongs to the camera, and can collide with an active
+        // client request. Do not reset the client's binary-stream parsing state.
+        tokio::time::timeout_at(deadline, self.send_bc_wire(&reply, enc))
             .await
             .map_err(|_| Error::ReplyTimeout)??;
-        self.last_received = tokio::time::Instant::now();
-        Ok(bc)
+        crate::diag::masked(format_args!("UDP camera heartbeat: replied 200"));
+        // Keep normal receive semantics, including idle scheduling and caller timeouts.
+        Ok(self.pending_heartbeat.take().expect("sent heartbeat"))
     }
 
     /// When `recv_bc` last returned a message, whichever task was reading
@@ -976,6 +1009,172 @@ mod tests {
         conn_a.send_bc(&bc, &EncryptionProtocol::Unencrypted).await.unwrap();
         let received = conn_b.recv_bc(&EncryptionProtocol::Unencrypted).await.unwrap();
         assert_eq!(received, bc);
+    }
+
+    // Independent BC wire fixtures: command 234 (0xea), channel 3, stream 2,
+    // number 91, status 200, empty body and explicit 24-byte header.
+    const HEARTBEAT_REQUEST: [u8; 24] = [
+        0xf0, 0xde, 0xbc, 0x0a, 0xea, 0, 0, 0, 0, 0, 0, 0,
+        3, 2, 91, 0, 200, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    const HEARTBEAT_REPLY: [u8; 24] = [
+        0xf0, 0xde, 0xbc, 0x0a, 0xea, 0, 0, 0, 0, 0, 0, 0,
+        3, 2, 91, 0, 200, 0, 0x14, 0x64, 0, 0, 0, 0,
+    ];
+
+    async fn receive_data(camera: &UdpSocket) -> UdpData {
+        let mut buf = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let (n, _) = camera.recv_from(&mut buf).await.unwrap();
+                if let Some((BcUdp::Data(data), consumed)) = read_bcudp(&buf[..n]).unwrap() {
+                    assert_eq!(consumed, n, "unexpected bytes in UDP datagram");
+                    break data;
+                }
+            }
+        }).await.expect("camera must receive a BC data packet")
+    }
+
+    #[tokio::test]
+    async fn udp_camera_heartbeat_is_answered_without_interrupting_message_delivery() {
+        let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let camera = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        let mut client = BcConnection::new(client_socket, PeerHandle {
+            addr: camera.local_addr().unwrap(), local_connection_id: 1, remote_connection_id: 2,
+            nonce: None, is_direct: false,
+        });
+        let enc = EncryptionProtocol::Aes { key: [0x42; 16] };
+        // Mark a real incoming video stream binary, then interleave heartbeat
+        // requests reusing its message number and a plaintext media continuation.
+        let ext = crate::protocol::bc::xml::Extension {
+            version: "1.1".into(), binary_data: Some(1), ..Default::default()
+        }.to_bytes();
+        let encrypted_ext = enc.encrypt(0, &ext);
+        let initial_media = b"first-media-fragment";
+        let header = BcHeader {
+            msg_id: 3, body_len: (encrypted_ext.len() + initial_media.len()) as u32,
+            channel_id: 0, stream_type: 1, msg_num: 91, response_code: 200, class: 0x0000,
+            payload_offset: Some(encrypted_ext.len() as u32),
+        };
+        let mut payload = crate::protocol::bc::header_codec::write_header(&header);
+        payload.extend_from_slice(&encrypted_ext);
+        payload.extend_from_slice(initial_media);
+        payload.extend_from_slice(&HEARTBEAT_REQUEST);
+        payload.extend_from_slice(&HEARTBEAT_REQUEST);
+        let continuation = b"unencrypted-video-continuation";
+        payload.extend(crate::protocol::bc::header_codec::write_header(&BcHeader {
+            body_len: continuation.len() as u32, payload_offset: Some(0), ..header
+        }));
+        payload.extend_from_slice(continuation);
+        let datagram = write_bcudp(&BcUdp::Data(UdpData { connection_id: 1, packet_id: 0, payload }));
+        camera.send_to(&datagram, client_addr).await.unwrap();
+        let initial = tokio::time::timeout(Duration::from_secs(2), client.recv_bc(&enc)).await.unwrap().unwrap();
+        assert_eq!(initial.body, BcBody::Modern(ModernMsg { extension_xml: Some(ext), payload: Some(initial_media.to_vec()) }));
+        for _ in 0..2 {
+            let received = tokio::time::timeout(Duration::from_secs(2), client.recv_bc(&enc)).await.unwrap().unwrap();
+            assert_eq!(received.meta, BcMeta { msg_id: 234, channel_id: 3, stream_type: 2, msg_num: 91, response_code: 200, class: 0 });
+            assert_eq!(received.body, BcBody::Modern(ModernMsg { extension_xml: None, payload: None }));
+        }
+        let received = tokio::time::timeout(Duration::from_secs(2), client.recv_bc(&enc)).await.unwrap().unwrap();
+        assert_eq!(received.body, BcBody::Modern(ModernMsg { extension_xml: None, payload: Some(continuation.to_vec()) }));
+        for packet_id in 0..2 {
+            let reply = receive_data(&camera).await;
+            assert_eq!(reply.connection_id, 2);
+            assert_eq!(reply.packet_id, packet_id);
+            assert_eq!(reply.payload, HEARTBEAT_REPLY, "exact wire response, including full header and empty body");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_udp_command_shapes_are_delivered_without_an_unsolicited_reply() {
+        let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let camera = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        let mut client = BcConnection::new(client_socket, PeerHandle {
+            addr: camera.local_addr().unwrap(), local_connection_id: 1, remote_connection_id: 2,
+            nonce: None, is_direct: false,
+        });
+        let enc = EncryptionProtocol::Unencrypted;
+        let mut other_status = HEARTBEAT_REQUEST;
+        other_status[16] = 201;
+        let mut other_command = HEARTBEAT_REQUEST;
+        other_command[4] = 235;
+        let mut nonempty = HEARTBEAT_REQUEST.to_vec();
+        nonempty[8] = 1;
+        nonempty.push(b'x');
+        let mut with_extension = HEARTBEAT_REQUEST.to_vec();
+        with_extension[8] = 1;
+        with_extension[20] = 1;
+        with_extension.push(b'x');
+        let fixtures = [HEARTBEAT_REPLY.to_vec(), other_status.to_vec(), other_command.to_vec(), nonempty, with_extension];
+        for (packet_id, bytes) in fixtures.iter().enumerate() {
+            let datagram = write_bcudp(&BcUdp::Data(UdpData { connection_id: 1, packet_id: packet_id as u32, payload: bytes.clone() }));
+            camera.send_to(&datagram, client_addr).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(2), client.recv_bc(&enc)).await.unwrap().unwrap();
+            assert_eq!(write_bc(&received, &enc), *bytes);
+        }
+        let mut buf = [0u8; 2048];
+        assert!(tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                let (n, _) = camera.recv_from(&mut buf).await.unwrap();
+                if matches!(read_bcudp(&buf[..n]).unwrap(), Some((BcUdp::Data(_), _))) {
+                    break;
+                }
+            }
+        }).await.is_err(), "non-heartbeat traffic must never provoke a BC data reply");
+    }
+
+    #[tokio::test]
+    async fn interrupted_heartbeat_reply_is_retried_without_losing_the_message() {
+        let client_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let camera = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client = BcConnection::new(client_socket, PeerHandle {
+            addr: camera.local_addr().unwrap(), local_connection_id: 1, remote_connection_id: 2,
+            nonce: None, is_direct: false,
+        });
+        let enc = EncryptionProtocol::Unencrypted;
+        let heartbeat = Bc {
+            meta: BcMeta { msg_id: 234, channel_id: 3, stream_type: 2, msg_num: 91, response_code: 200, class: 0x0000 },
+            body: BcBody::Modern(ModernMsg { extension_xml: None, payload: None }),
+        };
+        client.reassembly = HEARTBEAT_REQUEST.to_vec();
+        let Socket::Udp { send_state, .. } = &client.socket else { unreachable!() };
+        let send_state = send_state.clone();
+        let held = send_state.lock().await;
+        assert!(tokio::time::timeout(Duration::from_millis(20), client.recv_bc(&enc)).await.is_err());
+        assert_eq!(client.pending_heartbeat.as_ref(), Some(&heartbeat));
+        drop(held);
+        assert_eq!(client.recv_bc(&enc).await.unwrap(), heartbeat);
+        assert!(client.pending_heartbeat.is_none());
+        let state = send_state.lock().await;
+        assert_eq!(state.sent.len(), 1);
+        let payload = &state.sent[&0].payload;
+        let (pong, _) = read_bc(payload, &enc, &mut HashSet::new()).unwrap().unwrap();
+        assert_eq!(pong.meta.class, 0x6414);
+        assert_eq!(pong.meta.msg_num, heartbeat.meta.msg_num);
+        drop(state);
+        let wire = receive_data(&camera).await;
+        assert_eq!(wire.connection_id, 2);
+        assert_eq!(wire.packet_id, 0);
+        assert_eq!(wire.payload, HEARTBEAT_REPLY);
+    }
+
+    #[tokio::test]
+    async fn command_234_on_tcp_is_delivered_without_sending_a_reply() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut camera, _) = listener.accept().await.unwrap();
+        let mut client = BcConnection::from_tcp(socket);
+        let enc = EncryptionProtocol::Unencrypted;
+        let heartbeat = Bc {
+            meta: BcMeta { msg_id: 234, channel_id: 3, stream_type: 2, msg_num: 91, response_code: 200, class: 0x0000 },
+            body: BcBody::Modern(ModernMsg { extension_xml: None, payload: None }),
+        };
+        camera.write_all(&HEARTBEAT_REQUEST).await.unwrap();
+        assert_eq!(client.recv_bc(&enc).await.unwrap(), heartbeat);
+        let mut buf = [0u8; 64];
+        assert!(tokio::time::timeout(Duration::from_millis(20), camera.read(&mut buf)).await.is_err());
     }
 
     #[tokio::test]

@@ -65,6 +65,9 @@ pub const MSG_ID_CHANNEL_INFO: u32 = 145;
 /// in our captures, relay sessions included). Reoling sends it to keep an
 /// idle session open.
 pub const MSG_ID_LINK_TYPE: u32 = 93;
+/// Camera-originated heartbeat on Baichuan UDP sessions. Battery cameras
+/// require an empty response with status 200 under the same message number.
+pub const MSG_ID_UDP_HEARTBEAT: u32 = 234;
 
 /// Opens a recorded file for playback, by the `Id` a file search returned,
 /// right after a `MSG_ID_REPLAY_SEEK`. There is no XML reply. The device
