@@ -23,7 +23,7 @@ Version **1.0.7**, with installable packages since 1.0.0 (see [Installation](#in
 
 **What the app does today**
 
-- Devices: add by UID or IP, or pick one of the devices found on the local network; each connects at start unless Battery powered is enabled in its card menu, with its own name, channels and streams; one password per device, in the desktop keyring. The tested Reolink Solar Floodlight Cam defaults to on-demand after its first login; other battery cameras can opt in.
+- Devices: add by UID or IP, or pick one of the devices found on the local network; each connects at start unless Battery powered is enabled in its card menu, with its own name, channels and streams; one password per device, in the desktop keyring. The tested Reolink Solar Floodlight Cam defaults to on-demand after its first login; other battery cameras can opt in. With Battery powered enabled, the tested model also shows its last reported charge on its device card, with the reading time in a tooltip.
 - Diagnostic Log (Settings, or `reoling --diagnostics`): a connection and video log with UIDs, addresses and names masked, to attach to an issue; see [the guide](docs/DIAGNOSTIC-LOG.md).
 - Live view of a device or channel, the lightest stream first, Stop and Play, a latency setting; on-demand devices disconnect when stopped or left, except during an active download; fullscreen controls hide after 2.5 s unused.
 - Digital zoom in live view and playback: the wheel zooms at the pointer up to 16×, a left drag pans, a middle click shows the whole picture.

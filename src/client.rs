@@ -92,10 +92,46 @@ impl ChannelAbilities {
     }
 }
 
+/// Charge state reported by a battery-powered camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryCharge {
+    Discharging,
+    Charging,
+    Complete,
+    Unknown,
+}
+
+impl BatteryCharge {
+    pub fn from_reported(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "discharging" => Self::Discharging,
+            "charging" => Self::Charging,
+            "chargecomplete" => Self::Complete,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discharging => "discharging",
+            Self::Charging => "charging",
+            Self::Complete => "chargeComplete",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryStatus {
+    pub percent: u8,
+    pub charge: BatteryCharge,
+}
+
 /// Something the device told us without being asked, or as the answer to a
 /// request whose reader was busy streaming.
 #[derive(Debug, Clone)]
 pub enum DeviceUpdate {
+    Battery { channel_id: u8, status: BatteryStatus },
     Channels(Vec<ChannelInfo>),
     ChannelName { channel_id: u8, name: String },
     /// What each channel's camera can do.
@@ -761,6 +797,48 @@ fn encoding_update(bc: &Bc, debug_id: u32) -> Option<DeviceUpdate> {
     })
 }
 
+/// BatteryInfo arrives as a direct body or in a BatteryList. Only valid
+/// percentages from the battery command are accepted. Protocol reference:
+/// https://github.com/starkillerOG/reolink_aio/blob/main/reolink_aio/baichuan/baichuan.py
+fn battery_update(bc: &Bc) -> Option<DeviceUpdate> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize, Default)]
+    struct BatteryList {
+        #[serde(rename = "BatteryInfo", default)]
+        entries: Vec<BatteryInfo>,
+    }
+    #[derive(Deserialize)]
+    struct BatteryInfo {
+        #[serde(rename = "channelId")]
+        channel_id: u8,
+        #[serde(rename = "batteryPercent")]
+        percent: u8,
+        #[serde(rename = "chargeStatus", default)]
+        charge: String,
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(rename = "BatteryInfo", default)]
+        entries: Vec<BatteryInfo>,
+        #[serde(rename = "BatteryList", default)]
+        list: BatteryList,
+    }
+
+    if bc.meta.response_code != 200 && !(bc.meta.msg_id == MSG_ID_BATTERY_PUSH && bc.meta.response_code == 0) {
+        return None;
+    }
+    let BcBody::Modern(ModernMsg { payload: Some(payload), .. }) = &bc.body else { return None };
+    let body: Body = quick_xml::de::from_reader(payload.as_slice()).ok()?;
+    // Only the standalone camera is supported by the UI; avoid attributing
+    // a different channel's battery to its host device.
+    let info = body.entries.into_iter().chain(body.list.entries).find(|info| info.channel_id == 0 && info.percent <= 100)?;
+    Some(DeviceUpdate::Battery {
+        channel_id: info.channel_id,
+        status: BatteryStatus { percent: info.percent, charge: BatteryCharge::from_reported(&info.charge) },
+    })
+}
+
 /// `channel_uids` keeps each channel's camera UID from the pushed channel
 /// list, for the recorded-video requests that name the camera by it.
 fn pushed_update(
@@ -776,6 +854,17 @@ fn pushed_update(
     match settings::settings_reply(bc, pending_images, debug_id) {
         settings::Routed::Consumed(update) => return update,
         settings::Routed::NotOurs => {}
+    }
+    if matches!(bc.meta.msg_id, MSG_ID_BATTERY_PUSH | MSG_ID_GET_BATTERY) {
+        let update = battery_update(bc);
+        if crate::diag::on() {
+            let summary = match &update {
+                Some(DeviceUpdate::Battery { status, .. }) => format!("{}% {}", status.percent, status.charge.as_str()),
+                _ => "no valid standalone battery reading".to_string(),
+            };
+            crate::diag::masked(format_args!("{}DEBUG battery: msg={} code={} {summary}", debug_prefix(debug_id, None), bc.meta.msg_id, bc.meta.response_code));
+        }
+        return update;
     }
     if bc.meta.msg_id == MSG_ID_IMAGE_FILE || bc.meta.msg_id == MSG_ID_SNAP {
         if bc.meta.response_code == 0xffff {
@@ -3471,6 +3560,12 @@ impl ReolinkClient {
         self.send_control(MSG_ID_SET_COMPRESSION, channel_id, body.into_bytes()).await
     }
 
+    /// Requests battery status on the existing session. The answer, if any,
+    /// is delivered as a device update by the normal session reader.
+    pub async fn request_battery_status(&mut self) {
+        self.request_for_channel(MSG_ID_GET_BATTERY, 0).await;
+    }
+
     /// An empty request about one channel (the channel travels in the
     /// extension, as in the official app's requests for OSD settings).
     async fn request_for_channel(&mut self, msg_id: u32, channel_id: u8) {
@@ -4261,6 +4356,38 @@ mod keepalive_tests {
         Bc {
             meta: BcMeta { msg_id, channel_id: 0, stream_type: 0, msg_num, response_code: code, class: 0x0000 },
             body: BcBody::Modern(ModernMsg { extension_xml: extension, payload }),
+        }
+    }
+
+    #[tokio::test]
+    async fn battery_read_uses_the_existing_session_and_receives_valid_reports() {
+        let (mut client, mut device) = client_and_device().await;
+        let mut updates = client.take_channel_updates().unwrap();
+        client.request_battery_status().await;
+        let request = tokio::time::timeout(Duration::from_secs(1), device.recv_bc(&EncryptionProtocol::Unencrypted)).await.unwrap().unwrap();
+        assert_eq!((request.meta.msg_id, request.meta.channel_id, request.meta.stream_type, request.meta.class), (253, 0, 0, 0x6414));
+        let BcBody::Modern(ModernMsg { extension_xml: Some(extension), payload: None }) = request.body else { panic!("expected channel extension only") };
+        assert_eq!(Extension::from_bytes(&extension).unwrap().channel_id, Some(0));
+        let send = |id, code, xml: &str| device_message(id, request.meta.msg_num, code, None, Some(xml.as_bytes().to_vec()));
+        for reply in [
+            send(253, 400, "<body><BatteryInfo><channelId>0</channelId><batteryPercent>12</batteryPercent></BatteryInfo></body>"),
+            send(253, 200, "<body><BatteryInfo><channelId>0</channelId><batteryPercent>101</batteryPercent></BatteryInfo></body>"),
+            send(253, 200, "<body><BatteryInfo><channelId>0</channelId></BatteryInfo></body>"),
+            send(253, 200, "<body><BatteryInfo><channelId>1</channelId><batteryPercent>15</batteryPercent></BatteryInfo></body>"),
+            send(253, 200, "<body><BatteryInfo version=\"1.1\"><channelId>0</channelId><batteryPercent>67</batteryPercent><chargeStatus>charging</chargeStatus></BatteryInfo></body>"),
+            send(252, 200, "<body><BatteryList><BatteryInfo><channelId>0</channelId><batteryPercent>68</batteryPercent><chargeStatus>chargeComplete</chargeStatus></BatteryInfo></BatteryList></body>"),
+            send(252, 0, "<body><BatteryInfo><channelId>0</channelId><batteryPercent>0</batteryPercent><chargeStatus>futureValue</chargeStatus></BatteryInfo></body>"),
+        ] {
+            device.send_bc(&reply, &EncryptionProtocol::Unencrypted).await.unwrap();
+        }
+        let read = client.wait_for_pushes();
+        tokio::pin!(read);
+        for (percent, charge) in [(67, BatteryCharge::Charging), (68, BatteryCharge::Complete), (0, BatteryCharge::Unknown)] {
+            let received = tokio::select! {
+                _ = &mut read => panic!("session ended"),
+                update = tokio::time::timeout(Duration::from_secs(1), updates.recv()) => update.unwrap().unwrap(),
+            };
+            assert!(matches!(received, DeviceUpdate::Battery { channel_id: 0, status } if status == BatteryStatus { percent, charge }), "{received:?}");
         }
     }
 
@@ -7153,6 +7280,40 @@ mod keepalive_tests {
     async fn next_update(updates: &mut tokio::sync::mpsc::UnboundedReceiver<DeviceUpdate>) -> DeviceUpdate {
         let next = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await;
         next.expect("an update within 5 s").expect("the updates go on")
+    }
+
+    #[tokio::test]
+    async fn battery_reply_and_push_do_not_interrupt_live_video() {
+        let (mut client, mut device) = client_and_device().await;
+        let mut updates = client.take_channel_updates().unwrap();
+        client.request_battery_status().await;
+        let task = tokio::spawn(async move {
+            let read = device.recv_bc(&PLAIN).await.unwrap().meta;
+            assert_eq!(read.msg_id, 253);
+            let preview = device.recv_bc(&PLAIN).await.unwrap().meta;
+            assert_eq!(preview.msg_id, MSG_ID_VIDEO);
+            let xml = |percent| format!("<body><BatteryInfo><channelId>0</channelId><batteryPercent>{percent}</batteryPercent><chargeStatus>charging</chargeStatus></BatteryInfo></body>").into_bytes();
+            let mut ack = device_message(MSG_ID_VIDEO, preview.msg_num, 200, None, None);
+            ack.meta.stream_type = preview.stream_type;
+            let frame_data = [0, 0, 0, 1, 0x65, 1];
+            for message in [
+                device_message(253, read.msg_num, 200, None, Some(xml(59))),
+                ack,
+                media(&preview, video_unit(true, b"H264", 1000, &frame_data)),
+                device_message(252, 99, 200, None, Some(xml(60))),
+                media(&preview, video_unit(false, b"H264", 1040, &[0, 0, 0, 1, 0x41, 1])),
+            ] {
+                device.send_bc(&message, &PLAIN).await.unwrap();
+            }
+        });
+        let mut stream = client.start_video(0, StreamProfile::Sub).await.unwrap();
+        assert_eq!(next_frame(&mut stream).await.microseconds, 1000);
+        assert_eq!(next_frame(&mut stream).await.microseconds, 1040);
+        for percent in [59, 60] {
+            let update = next_update(&mut updates).await;
+            assert!(matches!(update, DeviceUpdate::Battery { channel_id: 0, status } if status.percent == percent));
+        }
+        task.await.unwrap();
     }
 
     /// What else comes in the middle of the old stream's tail is still passed

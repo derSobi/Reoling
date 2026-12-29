@@ -2703,14 +2703,15 @@ impl MainWindow {
     }
 
     fn toggle_on_demand(self: &Rc<Self>, key: &str) {
-        let enabled = {
+        let (enabled, reading) = {
             let mut devices = self.devices.borrow_mut();
             let Some(device) = devices.iter_mut().find(|d| d.key == key) else { return };
             let enabled = !device.connect_on_demand();
             device.on_demand = Some(enabled);
-            enabled
+            (enabled, device.visible_battery())
         };
         self.sidebar.set_on_demand(key, enabled);
+        self.sidebar.set_battery(key, reading);
         self.persist();
         if enabled {
             self.release_unused_on_demand();
@@ -2921,6 +2922,17 @@ impl MainWindow {
                     if !startup || !battery {
                         self.play(key);
                     }
+                }
+            }
+            DeviceEvent::Battery(status) => {
+                let reading = {
+                    let mut devices = self.devices.borrow_mut();
+                    devices.iter_mut().find(|device| device.key == key)
+                        .and_then(|device| device.record_battery(status, glib::real_time() / 1_000_000))
+                };
+                if let Some(reading) = reading {
+                    self.sidebar.set_battery(key, Some(reading));
+                    self.persist();
                 }
             }
             DeviceEvent::Initialized => {
@@ -3389,6 +3401,7 @@ impl MainWindow {
         }
         if let Some(device) = self.device(key) {
             self.sidebar.set_on_demand(key, device.connect_on_demand());
+            self.sidebar.set_battery(key, device.visible_battery());
         }
         self.persist();
         self.update_controls();

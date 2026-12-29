@@ -20,6 +20,7 @@ pub use crate::ui::playback_driver::{FileSpan, PlaybackEvent, PlayerPhase, Playe
 pub enum DeviceEvent {
     /// Logged in; carries the device's own name and model.
     Connected(DeviceIdentity),
+    Battery(reoling::BatteryStatus),
     /// Initial address discovery completed; an idle model-detection login may now be released.
     Initialized,
     /// The address a device added by UID reports for itself, on the network this machine is on (`network`).
@@ -816,6 +817,13 @@ fn address_action(ip: std::net::Ipv4Addr, won_by: Option<IpAddr>, rejected: Opti
     }
 }
 
+/// Only the verified battery model in battery mode is queried, once per session.
+async fn request_battery_if_supported(client: &mut ReolinkClient, policy: ConnectionPolicy, model: Option<&str>) {
+    if policy.battery_readout_enabled(model) {
+        client.request_battery_status().await;
+    }
+}
+
 /// Connects and logs in to a device on a dedicated thread with its own
 /// tokio runtime, and keeps the connection up: it listens for pushes (the
 /// channel list) and streams a channel on request. GTK is never touched from
@@ -1011,6 +1019,7 @@ pub fn spawn_device(
                 client.probe_settings(channel_id, &identity, &username).await;
             }
             let on_demand = connection_policy.on_demand(identity.model.as_deref());
+            let battery_model = identity.model.clone();
             let _ = tx.send(DeviceEvent::Connected(identity)).await;
             let _ = tx.send(DeviceEvent::EncodeProfiles(client.encode_profiles())).await;
             // Where the device is on its network, for the next start (a read; see `DeviceEvent::LanAddress`). Only
@@ -1058,6 +1067,16 @@ pub fn spawn_device(
             if thread_closing.load(Ordering::Acquire) {
                 client.disconnect().await;
                 return;
+            }
+            // One request on this existing authenticated session. No reply
+            // wait, retry or extra connection; shutdown can interrupt the send.
+            tokio::select! {
+                biased;
+                _ = thread_notify.notified() => {
+                    client.disconnect().await;
+                    return;
+                }
+                _ = request_battery_if_supported(&mut client, connection_policy, battery_model.as_deref()) => {}
             }
             let _ = tx.send(DeviceEvent::Initialized).await;
             serve(
@@ -1510,6 +1529,8 @@ async fn serve(
                         DeviceEvent::ChannelName { channel_id, name }
                     }
                     DeviceUpdate::Abilities(abilities) => DeviceEvent::Abilities(abilities),
+                    DeviceUpdate::Battery { channel_id: 0, status } => DeviceEvent::Battery(status),
+                    DeviceUpdate::Battery { .. } => continue,
                     DeviceUpdate::ZoomFocus { channel_id, zoom, focus } => {
                         DeviceEvent::ZoomFocus { channel_id, zoom, focus }
                     }
@@ -1878,6 +1899,63 @@ pub(crate) mod tests {
     fn device_message(request: &BcMeta, extension: Option<Vec<u8>>, payload: Option<Vec<u8>>) -> Bc {
         let meta = BcMeta { response_code: 200, class: 0x0000, ..request.clone() };
         Bc { meta, body: BcBody::Modern(ModernMsg { extension_xml: extension, payload }) }
+    }
+
+    #[tokio::test]
+    async fn battery_request_is_model_gated_and_a_missing_reply_does_not_prevent_shutdown() {
+        let (mut client, mut device) = client_and_device().await;
+        let mut saved = crate::ui::device_store::Device::new(super::ConnectTarget::Uid("test".into()));
+        saved.on_demand = Some(true);
+        for model in [None, Some("E1 Outdoor PoE"), Some("Reolink Home Hub")] {
+            super::request_battery_if_supported(&mut client, saved.connection_policy(), model).await;
+        }
+        saved.apply_identity("Garden", "Reolink Solar Floodlight Cam");
+        saved.on_demand = Some(false);
+        for model in [None, Some("Reolink Solar Floodlight Cam")] {
+            super::request_battery_if_supported(&mut client, saved.connection_policy(), model).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), device.recv_bc(&PLAIN)).await.is_err(), "automatic battery reads must not target unrelated models or disabled battery mode");
+        saved.on_demand = Some(true);
+        super::request_battery_if_supported(&mut client, saved.connection_policy(), Some("Reolink Solar Floodlight Cam")).await;
+        let request = soon(device.recv_bc(&PLAIN), "battery request").await.unwrap();
+        assert_eq!(request.meta.msg_id, 253);
+        // The camera stays silent. Closing the session must not wait for it.
+        tokio::time::timeout(crate::ui::main_window::DISCONNECT_GRACE, client.disconnect()).await.unwrap();
+        let logout = soon(device.recv_bc(&PLAIN), "logout").await.unwrap();
+        assert_eq!(logout.meta.msg_id, MSG_ID_LOGOUT);
+    }
+
+    #[tokio::test]
+    async fn battery_report_reaches_window_and_session_can_disconnect() {
+        let (mut client, mut device, mut disconnects, relay) = client_and_device_with_disconnect_witness().await;
+        let updates = client.take_channel_updates().unwrap();
+        let audio = client.take_audio().unwrap();
+        let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, events) = async_channel::unbounded();
+        let (requests, _incoming) = tokio::sync::mpsc::channel(1);
+        let (replays, _replay_incoming) = tokio::sync::mpsc::channel(1);
+        let gen = Arc::new(AtomicU64::new(0));
+        let closing = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let link = DeviceLink { events, commands, playback_gen: gen.clone(), downloads: RefCell::default(), closing: closing.clone(), shutdown_notify: notify.clone() };
+        super::request_battery_if_supported(&mut client, super::ConnectionPolicy::default(), Some("Solar Floodlight Cam")).await;
+        let request = soon(device.recv_bc(&PLAIN), "battery request").await.unwrap();
+        let xml = b"<body><BatteryInfo><channelId>0</channelId><batteryPercent>42</batteryPercent><chargeStatus>none</chargeStatus></BatteryInfo></body>";
+        device.send_bc(&device_message(&request.meta, None, Some(xml.to_vec())), &PLAIN).await.unwrap();
+        let connection = serve(client, command_rx, tx, updates, audio, gen, requests, replays, Arc::new(AudioOutput::new(1.0)), false, reoling::TrialGate::default(), Carried::default(), closing, notify);
+        tokio::pin!(connection);
+        let event = tokio::select! {
+            () = &mut connection => panic!("session ended before battery report"),
+            event = soon(link.events.recv(), "battery event") => event.unwrap(),
+        };
+        assert!(matches!(event, DeviceEvent::Battery(reoling::BatteryStatus { percent: 42, charge: reoling::BatteryCharge::Discharging })));
+        link.shutdown();
+        tokio::time::timeout(crate::ui::main_window::DISCONNECT_GRACE, async {
+            connection.await;
+            assert_eq!(disconnects.recv().await, Some((1, 2)));
+        }).await.unwrap();
+        assert_eq!(soon(device.recv_bc(&PLAIN), "logout").await.unwrap().meta.msg_id, MSG_ID_LOGOUT);
+        relay.abort();
     }
 
     /// One BcMedia key frame of `codec`, without an extra header.

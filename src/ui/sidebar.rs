@@ -4,10 +4,10 @@
 //! are whatever the active theme gives the standard `success`/`warning`/
 //! `error`/`dim-label` classes.
 
-use crate::ui::device_store::Device;
+use crate::ui::device_store::{BatteryReading, Device};
 use gtk4::prelude::*;
 use gtk4::{
-    Box as GtkBox, Button, Frame, GestureClick, Label, ListBox, ListBoxRow, MenuButton,
+    Box as GtkBox, Button, Frame, GestureClick, Image, Label, ListBox, ListBoxRow, MenuButton,
     Orientation, Popover, ScrolledWindow, SelectionMode, ToggleButton,
 };
 use std::cell::{Cell, RefCell};
@@ -48,6 +48,10 @@ struct Card {
     name: Label,
     dot: Label,
     status: Label,
+    battery: GtkBox,
+    battery_icon: Image,
+    battery_percent: Label,
+    on_demand_idle: Cell<bool>,
     /// The menu's "Device settings…" entry, sensitive only while the
     /// device is connected.
     settings: Button,
@@ -62,6 +66,20 @@ struct Card {
     /// The channel being watched (or last watched): what the folded list
     /// shows.
     current: Rc<Cell<u8>>,
+}
+
+/// A cached battery reading replaces the idle battery-powered caption.
+/// Active, failed and login-required states remain visible beside it.
+fn show_connection_status(on_demand_idle: bool, has_battery: bool) -> bool {
+    !on_demand_idle || !has_battery
+}
+
+impl Card {
+    fn update_status_visibility(&self) {
+        let visible = show_connection_status(self.on_demand_idle.get(), self.battery.get_visible());
+        self.dot.set_visible(visible);
+        self.status.set_visible(visible);
+    }
 }
 
 /// Folded, only the current channel shows; unfolded, all of them.
@@ -100,10 +118,41 @@ pub struct Sidebar {
 const DOT_CSS: &str = ".status-connected { color: @theme_selected_bg_color; } \
                        popover.card-menu button, popover.card-menu button label { color: @theme_fg_color; } \
                        popover.card-menu button:disabled, popover.card-menu button:disabled label \
-                       { color: @insensitive_fg_color; }";
+                       { color: @insensitive_fg_color; } \
+                       .battery-high { color: @success_color; } \
+                       .battery-medium { color: @warning_color; } \
+                       .battery-low { color: @error_color; }";
 
 fn on_demand_label(enabled: bool) -> &'static str {
     if enabled { "Battery powered: On" } else { "Battery powered: Off" }
+}
+
+/// Theme icon names (Adwaita and KDE/Breeze) for the reported level.
+fn battery_icons(status: reoling::BatteryStatus) -> (String, String) {
+    let level = ((u16::from(status.percent.min(100)) + 5) / 10) * 10;
+    match status.charge {
+        reoling::BatteryCharge::Charging if level == 100 => (
+            "battery-level-100-plugged-in-symbolic".into(),
+            "battery-100-charging-symbolic".into(),
+        ),
+        reoling::BatteryCharge::Charging => (
+            format!("battery-level-{level}-charging-symbolic"),
+            format!("battery-{level:03}-charging-symbolic"),
+        ),
+        reoling::BatteryCharge::Complete if level == 100 => (
+            "battery-level-100-charged-symbolic".into(),
+            "battery-100-charging-symbolic".into(),
+        ),
+        _ => (format!("battery-level-{level}-symbolic"), format!("battery-{level:03}-symbolic")),
+    }
+}
+
+fn battery_color(percent: u8) -> &'static str {
+    match percent {
+        0..=20 => "battery-low",
+        21..=49 => "battery-medium",
+        _ => "battery-high",
+    }
 }
 
 impl Sidebar {
@@ -224,6 +273,14 @@ impl Sidebar {
         let status = Label::new(None);
         status.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         status.set_halign(gtk4::Align::Start);
+        let battery = GtkBox::new(Orientation::Horizontal, 4);
+        let battery_icon = Image::new();
+        battery_icon.set_pixel_size(18);
+        let battery_percent = Label::new(None);
+        battery.append(&battery_icon);
+        battery.append(&battery_percent);
+        battery.set_visible(false);
+        status_row.append(&battery);
         status_row.append(&dot);
         status_row.append(&status);
         head.append(&status_row);
@@ -314,6 +371,10 @@ impl Sidebar {
                 name,
                 dot,
                 status,
+                battery,
+                battery_icon,
+                battery_percent,
+                on_demand_idle: Cell::new(false),
                 settings,
                 on_demand,
                 trial,
@@ -325,6 +386,7 @@ impl Sidebar {
         );
         let status = if device.connect_on_demand() { Status::OnDemand } else { Status::Failed("Not connected yet".to_string()) };
         self.set_status(&device.key, &status);
+        self.set_battery(&device.key, device.visible_battery());
     }
 
     pub fn remove_device(&self, key: &str) {
@@ -377,6 +439,36 @@ impl Sidebar {
         }
     }
 
+    pub fn set_battery(&self, key: &str, reading: Option<BatteryReading>) {
+        let cards = self.cards.borrow();
+        let Some(card) = cards.get(key) else { return };
+        card.battery.set_visible(reading.is_some());
+        card.update_status_visibility();
+        if let Some(reading) = reading {
+            let charge = match reading.status.charge {
+                reoling::BatteryCharge::Charging => "Charging",
+                reoling::BatteryCharge::Complete => "Charged",
+                reoling::BatteryCharge::Discharging => "Discharging",
+                reoling::BatteryCharge::Unknown => "Charging status unknown",
+            };
+            let (icon, fallback) = battery_icons(reading.status);
+            let theme = gtk4::IconTheme::for_display(&card.battery.display());
+            let name = if theme.has_icon(&icon) || !theme.has_icon(&fallback) { &icon } else { &fallback };
+            card.battery_icon.set_icon_name(Some(name));
+            for class in ["battery-low", "battery-medium", "battery-high"] {
+                card.battery_icon.remove_css_class(class);
+            }
+            card.battery_icon.add_css_class(battery_color(reading.status.percent));
+            card.battery_percent.set_text(&format!("{}%", reading.status.percent));
+            let date = gtk4::glib::DateTime::from_unix_local(reading.observed_at)
+                .and_then(|date| date.format("%d %b %Y %H:%M"))
+                .map(|text| text.to_string()).unwrap_or_else(|_| "Unknown time".to_string());
+            card.battery.set_tooltip_text(Some(&format!("Battery {}% · {charge}\nLast read {date}", reading.status.percent)));
+        } else {
+            card.battery.set_tooltip_text(None);
+        }
+    }
+
     pub fn set_status(&self, key: &str, status: &Status) {
         let cards = self.cards.borrow();
         let Some(card) = cards.get(key) else { return };
@@ -401,6 +493,8 @@ impl Sidebar {
         }
         card.status.set_text(text);
         card.status.set_tooltip_text(tooltip);
+        card.on_demand_idle.set(matches!(status, Status::OnDemand));
+        card.update_status_visibility();
     }
 
     /// Lists the device's connected channels by name under its card. Without
@@ -456,6 +550,33 @@ impl Sidebar {
                 button.set_active(*id == channel);
             }
             show_channels(&buttons, card.unfold.is_active(), channel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{battery_color, battery_icons, show_connection_status};
+    use reoling::{BatteryCharge, BatteryStatus};
+
+    #[test]
+    fn battery_reading_replaces_only_the_idle_on_demand_status() {
+        assert!(!show_connection_status(true, true));
+        assert!(show_connection_status(true, false));
+        assert!(show_connection_status(false, true));
+        assert!(show_connection_status(false, false));
+    }
+
+    #[test]
+    fn battery_indicator_uses_level_and_charging_icons_and_colors() {
+        let icon = |percent, charge| battery_icons(BatteryStatus { percent, charge });
+        assert_eq!(icon(0, BatteryCharge::Discharging), ("battery-level-0-symbolic".into(), "battery-000-symbolic".into()));
+        assert_eq!(icon(54, BatteryCharge::Charging), ("battery-level-50-charging-symbolic".into(), "battery-050-charging-symbolic".into()));
+        assert_eq!(icon(97, BatteryCharge::Charging), ("battery-level-100-plugged-in-symbolic".into(), "battery-100-charging-symbolic".into()));
+        assert_eq!(icon(100, BatteryCharge::Complete).0, "battery-level-100-charged-symbolic");
+        assert_eq!(icon(98, BatteryCharge::Unknown).0, "battery-level-100-symbolic");
+        for (percent, expected) in [(0, "battery-low"), (20, "battery-low"), (21, "battery-medium"), (49, "battery-medium"), (50, "battery-high"), (100, "battery-high")] {
+            assert_eq!(battery_color(percent), expected);
         }
     }
 }
