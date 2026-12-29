@@ -3,7 +3,7 @@
 //! video is suspended and the sidebar picks the device to play back from;
 //! leaving the page brings live video back as it was.
 
-use crate::ui::bridge::{spawn_device, Carried, ConnectTarget, DeviceEvent, DeviceLink, ReplaySinkRequest, SinkRequest};
+use crate::ui::bridge::{spawn_device, Carried, ConnectTarget, DeviceEvent, DeviceLink, DownloadEvent, ReplaySinkRequest, SinkRequest};
 use crate::ui::device_settings::{self, DeviceSettings};
 use crate::ui::device_store::{self, Device};
 use crate::ui::settings_pages;
@@ -23,7 +23,7 @@ use gtk4::{
     Revealer, RevealerTransitionType, Stack, StackSwitcher, ToggleButton,
 };
 use reoling::{
-    looks_multi_channel, CameraPage, DeviceKind, DevicePage, SettingsGates, SettingsTarget, SettingsWrite,
+    CameraPage, DeviceKind, DevicePage, SettingsGates, SettingsTarget, SettingsWrite,
     StreamProfile,
 };
 use std::cell::{Cell, RefCell};
@@ -41,7 +41,7 @@ const PTZ_SPEED: u8 = 32;
 /// below it.
 const LOGO_MARGIN: i32 = 5;
 
-const DISCONNECT_GRACE: Duration = Duration::from_millis(200);
+pub(crate) const DISCONNECT_GRACE: Duration = Duration::from_millis(200);
 
 /// Why a live picture was asked for.
 enum SnapPurpose {
@@ -104,6 +104,89 @@ fn stream_selectable(watching: bool, streaming: bool, refused: bool) -> bool {
 struct Link {
     id: u64,
     link: DeviceLink,
+}
+
+#[derive(Clone, Copy)]
+struct PendingConnection {
+    id: u64,
+    interactive: bool,
+}
+
+struct RetiringLink {
+    id: u64,
+    reconnect: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionRequest {
+    Lookup,
+    WaitingForPassword,
+    WaitingForRetirement,
+}
+
+/// Owns outstanding asynchronous connection intents. The generation is
+/// checked when a credential lookup or a retiring link actually finishes.
+#[derive(Default)]
+struct ConnectionRequests {
+    connecting: HashMap<String, PendingConnection>,
+    retiring: HashMap<String, RetiringLink>,
+}
+
+impl ConnectionRequests {
+    fn request(&mut self, key: &str, id: u64, interactive: bool) -> ConnectionRequest {
+        if let Some(pending) = self.connecting.get_mut(key) {
+            pending.interactive |= interactive;
+            return ConnectionRequest::WaitingForPassword;
+        }
+        if let Some(retiring) = self.retiring.get_mut(key) {
+            retiring.reconnect = Some(retiring.reconnect.unwrap_or(false) || interactive);
+            return ConnectionRequest::WaitingForRetirement;
+        }
+        self.connecting.insert(key.to_string(), PendingConnection { id, interactive });
+        ConnectionRequest::Lookup
+    }
+
+    fn lookup_finished(&mut self, key: &str, id: u64) -> Option<bool> {
+        if self.connecting.get(key).is_some_and(|pending| pending.id == id) {
+            self.connecting.remove(key).map(|pending| pending.interactive)
+        } else {
+            None
+        }
+    }
+
+    fn cancel(&mut self, key: &str) -> bool {
+        let pending = self.connecting.remove(key).is_some();
+        let reconnect = self.retiring.get_mut(key).and_then(|retiring| retiring.reconnect.take()).is_some();
+        pending || reconnect
+    }
+
+    fn retire(&mut self, key: &str, id: u64) {
+        self.retiring.insert(key.to_string(), RetiringLink { id, reconnect: None });
+    }
+
+    fn is_retiring(&self, key: &str, id: u64) -> bool {
+        self.retiring.get(key).is_some_and(|retiring| retiring.id == id)
+    }
+
+    fn retirement_finished(&mut self, key: &str, id: u64) -> Option<bool> {
+        if self.is_retiring(key, id) {
+            self.retiring.remove(key).and_then(|retiring| retiring.reconnect)
+        } else {
+            None
+        }
+    }
+
+    fn is_connecting(&self, key: &str) -> bool {
+        self.connecting.contains_key(key) || self.retiring.get(key).is_some_and(|retiring| retiring.reconnect.is_some())
+    }
+
+    fn shutdown(&mut self) -> bool {
+        self.connecting.clear();
+        for link in self.retiring.values_mut() {
+            link.reconnect = None;
+        }
+        !self.retiring.is_empty()
+    }
 }
 
 /// Where a trial stands (see `Trials`).
@@ -339,6 +422,34 @@ impl Wiring<'_> {
         }
     }
 
+    /// Releases the complete device session, rather than only stopping video.
+    fn disconnect(&mut self, key: &str) {
+        self.cancel_trial(key);
+        self.trials.clear_refusal(key);
+        self.carried.remove(key);
+        self.links.remove(key); // DeviceLink::drop sends Shutdown.
+    }
+
+    /// Releases an on-demand device once no view or download needs it.
+    /// Returns true only when a link or a pending request was actually released.
+    fn release_idle(&mut self, device: &Device, playing: Option<&str>, autoplay: Option<&str>, playback: Option<&str>, requests: &mut ConnectionRequests) -> bool {
+        let key = device.key.as_str();
+        let downloading = self.links.get(key).is_some_and(|link| link.link.has_download());
+        if !release_on_demand(device, playing, autoplay, playback, downloading) {
+            return false;
+        }
+        let cancelled = requests.cancel(key);
+        let link_id = self.links.get(key).map(|link| link.id);
+        if let Some(id) = link_id {
+            requests.retire(key, id);
+        }
+        if !cancelled && link_id.is_none() {
+            return false;
+        }
+        self.disconnect(key);
+        true
+    }
+
     /// The window closes: every trial ends and every link logs out. Whether any link was told.
     fn shutdown(&mut self) -> bool {
         self.cancel_all_trials();
@@ -404,6 +515,7 @@ trait Paths {
     fn show_message(&self, text: &str);
     /// Stop's widget work once the live view of `key` has stopped.
     fn stopped(&self, key: &str);
+    fn release_unused_on_demand(&self);
     /// The Playback page's widget work once the live view of `key` has stopped; it starts again when the page is
     /// left.
     fn suspended(&self, key: &str);
@@ -437,6 +549,7 @@ trait Paths {
         let Some(key) = self.wired(|w| w.stop_watched(watched)) else { return };
         self.end_talk();
         self.stopped(&key);
+        self.release_unused_on_demand();
     }
 
     /// Live video makes way for the Playback page: the stream stops but nothing is forgotten (unlike the Stop
@@ -468,6 +581,7 @@ trait Paths {
         let profile = self.starting(key, channel);
         self.wired(|w| w.play(key, channel, profile));
         self.started(channel, previous.as_deref() != Some(key));
+        self.release_unused_on_demand();
     }
 
     /// The diagnostic log was switched in the settings to `on`; `apply` puts the new settings in force. Turned off,
@@ -558,6 +672,11 @@ impl Paths for MainWindow {
         } else {
             self.camera_settings.stopped_while_closed(key);
         }
+        self.clear_pending_on_demand();
+    }
+
+    fn release_unused_on_demand(&self) {
+        MainWindow::release_unused_on_demand(self);
     }
 
     fn suspended(&self, key: &str) {
@@ -636,9 +755,28 @@ impl Paths for MainWindow {
         self.connect(key, false);
     }
 
+    fn shutdown_all(&self) {
+        self.closing_window.set(true);
+        let retiring = self.connection_requests.borrow_mut().shutdown();
+        if self.wired(|w| w.shutdown()) || retiring {
+            self.grace();
+        }
+    }
+
     fn grace(&self) {
         std::thread::sleep(DISCONNECT_GRACE);
     }
+}
+
+fn startup_connections(devices: &[Device], last: Option<&str>, auto_live_view: bool) -> (Vec<String>, Option<String>) {
+    let keys: Vec<String> = devices.iter().filter(|device| !device.connect_on_demand()).map(|device| device.key.clone()).collect();
+    let autoplay = last.filter(|key| auto_live_view && keys.iter().any(|connected| connected == key)).map(str::to_string);
+    (keys, autoplay)
+}
+
+fn release_on_demand(device: &Device, playing: Option<&str>, autoplay: Option<&str>, playback: Option<&str>, downloading: bool) -> bool {
+    let key = device.key.as_str();
+    device.connect_on_demand() && playing != Some(key) && autoplay != Some(key) && playback != Some(key) && !downloading
 }
 
 /// The streams a channel advertises: what the device's channel list says (`listed`), and for a device without
@@ -728,8 +866,11 @@ pub struct MainWindow {
     /// Devices whose password was typed in the login dialog and has not
     /// logged in yet.
     typed_logins: RefCell<HashMap<String, TypedLogin>>,
-    /// Every device is connected all the time; streaming is separate.
+    /// The current connections, including devices still logging in.
     links: RefCell<HashMap<String, Link>>,
+    /// Credential lookups awaiting a connection, keyed by link generation.
+    connection_requests: RefCell<ConnectionRequests>,
+    closing_window: Cell<bool>,
     preset_queue: RefCell<std::collections::VecDeque<u8>>,
     preset_in_flight: Cell<bool>,
     preset_queue_generation: Cell<u64>,
@@ -752,11 +893,12 @@ pub struct MainWindow {
     /// connected.
     playing: RefCell<Option<String>>,
     autoplay: RefCell<Option<String>>,
+    /// Whether the pending autoplay came from the startup preference.
+    startup_autoplay: Cell<bool>,
     /// Restored on the next start.
     last_played: RefCell<Option<String>>,
     settings: RefCell<Settings>,
     audio: Arc<AudioOutput>,
-    sink_request_tx: tokio::sync::mpsc::Sender<SinkRequest>,
     /// The Playback page's picture: recorded footage only, fed by the device
     /// threads through `replay_sink_request_tx`.
     replay_video: Rc<VideoView>,
@@ -795,17 +937,6 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
     let audio = Arc::new(AudioOutput::new(settings.volume));
     let video = Rc::new(VideoView::new());
 
-    // Every connection's network thread asks here for a `VideoSink` once it
-    // knows the codec; building the pipeline touches the `ZoomPicture`, so it
-    // has to happen on the GTK main thread (see `bridge::spawn_connection`).
-    let (sink_request_tx, mut sink_request_rx) = tokio::sync::mpsc::channel::<SinkRequest>(8);
-    let video_for_sink = Rc::clone(&video);
-    glib::spawn_future_local(async move {
-        while let Some((video_type, reply)) = sink_request_rx.recv().await {
-            let _ = reply.send(video_for_sink.ensure_sink(video_type));
-        }
-    });
-
     // The same for recorded footage, into its own view (answered once the
     // Playback page exists, below).
     let replay_video = Rc::new(VideoView::new_replay(settings.volume));
@@ -840,6 +971,7 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
             }),
             on_settings: Box::new(with_key(MainWindow::open_device_settings)),
             on_relogin: Box::new(with_key(MainWindow::relogin)),
+            on_toggle_on_demand: Box::new(with_key(MainWindow::toggle_on_demand)),
             on_remove: Box::new(with_key(MainWindow::ask_remove)),
             on_trial: Box::new(with_key(MainWindow::start_trial)),
         });
@@ -1476,6 +1608,8 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
             passwords: RefCell::new(HashMap::new()),
             typed_logins: RefCell::new(HashMap::new()),
             links: RefCell::new(HashMap::new()),
+            connection_requests: RefCell::new(ConnectionRequests::default()),
+            closing_window: Cell::new(false),
             preset_queue: RefCell::new(std::collections::VecDeque::new()),
             preset_in_flight: Cell::new(false),
             preset_queue_generation: Cell::new(0),
@@ -1489,10 +1623,10 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
             next_link_id: Cell::new(1),
             playing: RefCell::new(None),
             autoplay: RefCell::new(None),
+            startup_autoplay: Cell::new(false),
             last_played: RefCell::new(None),
             settings: RefCell::new(settings),
             audio: Arc::clone(&audio),
-            sink_request_tx,
             replay_video: Rc::clone(&replay_video),
             replay_sink_request_tx,
             playback,
@@ -1535,9 +1669,9 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
     });
 
     *main.last_played.borrow_mut() = last.clone();
-    if main.settings.borrow().auto_live_view {
-        *main.autoplay.borrow_mut() = last;
-    }
+    let (keys, autoplay) = startup_connections(&devices, last.as_deref(), main.settings.borrow().auto_live_view);
+    main.startup_autoplay.set(autoplay.is_some());
+    *main.autoplay.borrow_mut() = autoplay;
     main.video.widget().set_keep_aspect_ratio(!main.settings.borrow().stretch);
     main.replay_video.widget().set_keep_aspect_ratio(!main.settings.borrow().stretch);
     main.sidebar.set_trials_shown(recording());
@@ -1561,7 +1695,6 @@ pub fn build(app: &Application) -> Rc<MainWindow> {
     } else {
         main.show_message("Select a device");
     }
-    let keys: Vec<String> = main.devices.borrow().iter().map(|d| d.key.clone()).collect();
     for key in keys {
         main.connect(&key, false);
     }
@@ -2363,14 +2496,15 @@ impl MainWindow {
             .map(|d| d.multi_channel)
             .unwrap_or(false);
         let stopped = self.stopped.borrow().is_some();
-        let (icon, tip) = if playing.is_none() && stopped {
+        let pending = self.autoplay.borrow().as_deref().and_then(|key| self.device(key)).is_some_and(|device| device.connect_on_demand());
+        let (icon, tip) = if playing.is_none() && stopped && !pending {
             ("media-playback-start-symbolic", "Play")
         } else {
             ("media-playback-stop-symbolic", "Stop")
         };
         self.stop.set_icon_name(icon);
         self.stop.set_tooltip_text(Some(tip));
-        self.stop.set_sensitive(playing.is_some() || stopped);
+        self.stop.set_sensitive(playing.is_some() || stopped || pending);
         self.snapshot.set_sensitive(self.streaming.get());
         // What this channel's camera can do; until the device has said, assume
         // it can (a wrong guess is answered with a refusal).
@@ -2465,6 +2599,8 @@ impl MainWindow {
     fn ask_login(self: &Rc<Self>, device: Device) {
         let this = Rc::clone(self);
         let key = device.key.clone();
+        let cancel_key = key.clone();
+        let on_cancel = Rc::downgrade(self);
         // A typed login that has not logged in yet is what the user last typed.
         let username = self.typed_logins.borrow().get(&key).map_or(device.username.clone(), |t| t.username.clone());
         dialogs::login(
@@ -2478,7 +2614,8 @@ impl MainWindow {
                 let remember = if keep { Remember::Store } else { Remember::Forget };
                 this.typed_logins.borrow_mut().insert(key.clone(), TypedLogin { username, remember });
                 this.cancel_trial(&key);
-                this.links.borrow_mut().remove(&key);
+                this.connection_requests.borrow_mut().cancel(&key);
+                this.retire_on_demand_link(&key);
                 this.connected.borrow_mut().remove(&key);
                 this.channel_lists.borrow_mut().remove(&key);
                 // The old connection goes without a word; the Playback page
@@ -2486,8 +2623,14 @@ impl MainWindow {
                 // it had out on the old one.
                 this.playback.device_reconnecting(&key);
                 this.camera_settings.reconnecting(&key);
+                this.startup_autoplay.set(false);
                 *this.autoplay.borrow_mut() = Some(key.clone());
                 this.connect(&key, true);
+            },
+            move || {
+                if let Some(window) = on_cancel.upgrade() {
+                    window.cancel_pending_for(&cancel_key);
+                }
             },
         );
     }
@@ -2534,14 +2677,101 @@ impl MainWindow {
         }
     }
 
+    fn retire_on_demand_link(&self, key: &str) {
+        if self.device(key).is_some_and(|device| device.connect_on_demand()) {
+            if let Some(id) = self.links.borrow().get(key).map(|link| link.id) {
+                self.connection_requests.borrow_mut().retire(key, id);
+            }
+        }
+        self.links.borrow_mut().remove(key);
+    }
+
+    fn cancel_pending_for(&self, key: &str) {
+        if self.autoplay.borrow().as_deref() == Some(key)
+            && self.device(key).is_some_and(|device| device.connect_on_demand()) {
+            self.clear_pending_on_demand();
+            self.update_controls();
+        }
+    }
+
+    fn clear_pending_on_demand(&self) {
+        let pending = self.autoplay.borrow().clone();
+        if pending.as_deref().and_then(|key| self.device(key)).is_some_and(|device| device.connect_on_demand()) {
+            self.autoplay.borrow_mut().take();
+            self.startup_autoplay.set(false);
+        }
+    }
+
+    fn toggle_on_demand(self: &Rc<Self>, key: &str) {
+        let enabled = {
+            let mut devices = self.devices.borrow_mut();
+            let Some(device) = devices.iter_mut().find(|d| d.key == key) else { return };
+            let enabled = !device.connect_on_demand();
+            device.on_demand = Some(enabled);
+            enabled
+        };
+        self.sidebar.set_on_demand(key, enabled);
+        self.persist();
+        if enabled {
+            self.release_unused_on_demand();
+            if !self.links.borrow().contains_key(key) && !self.connection_requests.borrow().is_connecting(key) {
+                self.sidebar.set_status(key, &Status::OnDemand);
+            }
+        } else {
+            self.connect(key, false);
+        }
+    }
+
+    /// On-demand links belong to the active view, an explicit pending login,
+    /// or an outstanding recording download. When no such work remains,
+    /// dropping the link requests Shutdown and the device thread disconnects.
+    fn release_unused_on_demand(&self) {
+        self.release_on_demand_devices(None);
+    }
+
+    fn release_on_demand_devices(&self, only: Option<&str>) {
+        let playing = self.playing_key();
+        let autoplay = self.autoplay.borrow().clone();
+        let playback = self.playback.is_shown().then(|| self.playback.device_key()).flatten();
+        let devices: Vec<Device> = self.devices.borrow().iter().filter(|device| {
+            only.is_none_or(|key| key == device.key) && device.connect_on_demand()
+        }).cloned().collect();
+        for device in devices {
+            let released = self.wired(|w| w.release_idle(&device, playing.as_deref(), autoplay.as_deref(), playback.as_deref(), &mut self.connection_requests.borrow_mut()));
+            if !released {
+                continue;
+            }
+            let key = device.key;
+            let had_link = self.connected.borrow().contains(&key);
+            self.connected.borrow_mut().remove(&key);
+            self.channel_lists.borrow_mut().remove(&key);
+            self.sidebar.set_status(&key, &Status::OnDemand);
+            self.refresh_settings_entry(&key);
+            if had_link && self.device_settings.is_open_for(&key) {
+                self.device_settings.lost("Disconnected on demand");
+            }
+        }
+        self.refresh_trial_entries();
+    }
+
     /// Opens the device's connection (login, name, channels) without
     /// streaming anything. With `interactive`, asks for the login when no
     /// password is known.
     fn connect(self: &Rc<Self>, key: &str, interactive: bool) {
-        if self.links.borrow().contains_key(key) {
+        if self.closing_window.get() || self.links.borrow().contains_key(key) {
             return;
         }
         let Some(device) = self.device(key) else { return };
+        let id = self.next_link_id.get();
+        let action = self.connection_requests.borrow_mut().request(key, id, interactive);
+        match action {
+            ConnectionRequest::WaitingForPassword => return,
+            ConnectionRequest::WaitingForRetirement => {
+                self.sidebar.set_status(key, &Status::Connecting);
+                return;
+            }
+            ConnectionRequest::Lookup => self.next_link_id.set(id + 1),
+        }
         self.sidebar.set_status(key, &Status::Connecting);
         let this = Rc::clone(self);
         let key = key.to_string();
@@ -2551,6 +2781,11 @@ impl MainWindow {
                 Some(p) => Some(p),
                 None => secrets::lookup(key.clone()).await,
             };
+            let interactive = this.connection_requests.borrow_mut().lookup_finished(&key, id);
+            let Some(interactive) = interactive else { return };
+            if this.closing_window.get() {
+                return;
+            }
             let Some(password) = password else {
                 this.sidebar.set_status(&key, &Status::LoginNeeded("No saved password".into()));
                 if interactive {
@@ -2577,6 +2812,17 @@ impl MainWindow {
                 let unused = "NEGOTIATION device: the saved address is not used on this network";
                 reoling::diag::masked(format_args!("{unused}"));
             }
+            let (sink_request_tx, mut sink_request_rx) = tokio::sync::mpsc::channel::<SinkRequest>(8);
+            let sink_owner = Rc::downgrade(&this);
+            let sink_key = key.clone();
+            glib::spawn_future_local(async move {
+                while let Some((video_type, reply)) = sink_request_rx.recv().await {
+                    let Some(window) = sink_owner.upgrade() else { break };
+                    if !window.closing_window.get() && window.links.borrow().get(&sink_key).map(|link| link.id) == Some(id) {
+                        let _ = reply.send(window.video.ensure_sink(video_type));
+                    }
+                }
+            });
             let link = spawn_device(
                 device.target.clone(),
                 username,
@@ -2584,7 +2830,8 @@ impl MainWindow {
                 saved,
                 device.lan_rejected,
                 device.learns_address_on(network),
-                this.sink_request_tx.clone(),
+                device.connection_policy(),
+                sink_request_tx,
                 this.replay_sink_request_tx.clone(),
                 Arc::clone(&this.audio),
                 place,
@@ -2593,14 +2840,24 @@ impl MainWindow {
                 carried,
             );
             let events = link.events.clone();
-            let id = this.next_link_id.get();
-            this.next_link_id.set(id + 1);
             this.links.borrow_mut().insert(key.clone(), Link { id, link });
             while let Ok(event) = events.recv().await {
                 if this.links.borrow().get(&key).map(|l| l.id) != Some(id) {
-                    break; // replaced or removed
+                    // A retired on-demand link must finish logout before another
+                    // login of the same device can begin. Ignore all its late events.
+                    if this.connection_requests.borrow().is_retiring(&key, id) {
+                        if matches!(&event, DeviceEvent::LanAddress { .. }) && !this.closing_window.get() {
+                            this.on_event(&key, event);
+                        }
+                        continue;
+                    }
+                    break;
                 }
                 this.on_event(&key, event);
+            }
+            let reconnect = this.connection_requests.borrow_mut().retirement_finished(&key, id);
+            if let Some(interactive) = reconnect {
+                this.connect(&key, interactive);
             }
         });
     }
@@ -2659,8 +2916,17 @@ impl MainWindow {
                 }
                 if self.autoplay.borrow().as_deref() == Some(key) {
                     self.autoplay.borrow_mut().take();
-                    self.play(key);
+                    let startup = self.startup_autoplay.replace(false);
+                    let battery = self.device(key).is_some_and(|d| d.connection_policy().on_demand(Some(&d.model)));
+                    if !startup || !battery {
+                        self.play(key);
+                    }
                 }
+            }
+            DeviceEvent::Initialized => {
+                // The model was saved at Connected, so Stop or close is safe
+                // immediately. Let this idle discovery login finish its own metadata.
+                self.release_on_demand_devices(Some(key));
             }
             DeviceEvent::Channels(channels) => {
                 for channel in &channels {
@@ -2920,7 +3186,8 @@ impl MainWindow {
             DeviceEvent::LoginRejected => {
                 // A trial's connection made again and refused: the trial is over, the next connection is normal.
                 self.trials.borrow_mut().end(key);
-                self.links.borrow_mut().remove(key);
+                self.retire_on_demand_link(key);
+                self.cancel_pending_for(key);
                 self.connected.borrow_mut().remove(key);
                 self.channel_lists.borrow_mut().remove(key);
                 self.passwords.borrow_mut().remove(key);
@@ -2952,7 +3219,10 @@ impl MainWindow {
                 if self.trials.borrow_mut().end(key) == Some(Phase::OnLink) {
                     self.trial_line(key, "TRIAL ended: the connection was lost");
                 }
-                self.links.borrow_mut().remove(key);
+                let retry_live = self.autoplay.borrow().as_deref() == Some(key)
+                    && self.device(key).is_some_and(|device| device.connect_on_demand());
+                self.retire_on_demand_link(key);
+                self.cancel_pending_for(key);
                 self.connected.borrow_mut().remove(key);
                 self.channel_lists.borrow_mut().remove(key);
                 self.sidebar.set_status(key, &Status::Failed(reason.clone()));
@@ -2963,11 +3233,22 @@ impl MainWindow {
                     self.device_settings.lost(&reason);
                 }
                 if self.lan_warning_due.borrow_mut().remove(key) {
-                    self.warn_lan_answer_held(key);
+                    self.warn_lan_answer_held(key, retry_live);
                 }
             }
             DeviceEvent::Playback(event) => self.playback.on_event(key, event),
-            DeviceEvent::Download(event) => self.playback.on_download(key, event),
+            DeviceEvent::Download(event) => {
+                let finished = matches!(&event, DownloadEvent::Finished { .. });
+                if finished {
+                    if let Some(link) = self.links.borrow().get(key) {
+                        link.link.download_finished(event.session());
+                    }
+                }
+                self.playback.on_download(key, event);
+                if finished {
+                    self.release_on_demand_devices(Some(key));
+                }
+            }
             // The settings pages: a camera tab goes to the camera window when
             // it shows that channel of the watched device or, once closed,
             // while that tab's save or re-read is under way (the read a save
@@ -3051,23 +3332,29 @@ impl MainWindow {
         if !self.connected.borrow().contains(&key) {
             self.connect(&key, true);
         }
+        self.release_unused_on_demand();
     }
 
     fn leave_playback(self: &Rc<Self>) {
         // First: clears the page's `shown`, which `play` checks.
         self.playback.leave();
-        let Some(key) = self.resume_live.borrow_mut().take() else { return };
+        let Some(key) = self.resume_live.borrow_mut().take() else {
+            self.release_unused_on_demand();
+            return;
+        };
         if self.connected.borrow().contains(&key) {
             self.play(&key);
-        } else if self.links.borrow().contains_key(&key) {
+        } else if self.links.borrow().contains_key(&key) || self.connection_requests.borrow().is_connecting(&key) {
             // Still logging in: live starts once it has.
             self.show_message("Starting…");
             *self.autoplay.borrow_mut() = Some(key);
+            self.update_controls();
         } else {
             // Gone while the page was shown; a click on it connects again,
             // as after any lost connection.
             self.show_message("Select a device");
         }
+        self.release_unused_on_demand();
     }
 
     fn lost_playing(&self, key: &str, reason: &str) {
@@ -3094,20 +3381,14 @@ impl MainWindow {
         let text = |s: &Option<String>| s.clone().unwrap_or_default().trim().to_string();
         let (name, model) = (text(&identity.name), text(&identity.model));
         reoling::diag::conceal(&name);
-        let multi = looks_multi_channel(&name, &model);
         if let Some(d) = self.devices.borrow_mut().iter_mut().find(|d| d.key == key) {
-            if !model.is_empty() {
-                d.model = model.clone();
-            }
-            if !name.is_empty() {
-                d.name = name.clone();
-            }
-            if !name.is_empty() || !model.is_empty() {
-                d.multi_channel = multi;
-            }
+            d.apply_identity(&name, &model);
         }
         if !name.is_empty() {
             self.sidebar.set_name(key, &name);
+        }
+        if let Some(device) = self.device(key) {
+            self.sidebar.set_on_demand(key, device.connect_on_demand());
         }
         self.persist();
         self.update_controls();
@@ -3146,21 +3427,34 @@ impl MainWindow {
     /// While the Playback page is shown, play back its recordings instead.
     fn activate(self: &Rc<Self>, key: &str) {
         let Some(device) = self.device(key) else { return };
+        if self.startup_autoplay.replace(false) {
+            // An explicit selection supersedes the one restored at startup, even
+            // when that device has not reported its model yet.
+            self.autoplay.borrow_mut().take();
+        }
+        if !self.playback.is_shown() && self.playing_key().as_deref().is_some_and(|previous| previous != key && self.device(previous).is_some_and(|d| d.connect_on_demand())) {
+            self.stop();
+        }
         if self.playback.is_shown() {
             self.sidebar.select(key);
             self.sidebar.mark_channel(key, device.channel);
             *self.resume_live.borrow_mut() = Some(key.to_string());
             self.playback.select(key, device.channel, self.playback_readiness(key));
+            self.clear_pending_on_demand();
             if !self.connected.borrow().contains(key) {
                 self.connect(key, true);
             }
+            self.release_unused_on_demand();
             return;
         }
         if self.connected.borrow().contains(key) {
+            self.clear_pending_on_demand();
             self.play(key);
         } else {
             *self.autoplay.borrow_mut() = Some(key.to_string());
             self.connect(key, true);
+            self.release_unused_on_demand();
+            self.update_controls();
         }
     }
 
@@ -3180,11 +3474,20 @@ impl MainWindow {
             self.stop();
             return;
         }
+        let pending = self.autoplay.borrow().clone().filter(|key| self.device(key).is_some_and(|device| device.connect_on_demand()));
+        if let Some(key) = pending {
+            self.clear_pending_on_demand();
+            *self.stopped.borrow_mut() = Some(key);
+            self.release_unused_on_demand();
+            self.show_message("Select a device");
+            self.update_controls();
+            return;
+        }
         // Copied out first: `play` changes `stopped`, so a borrow must not
         // still be held when it runs.
         let stopped = self.stopped.borrow().clone();
         if let Some(key) = stopped {
-            self.play(&key);
+            self.activate(&key);
         }
     }
 
@@ -3200,7 +3503,7 @@ impl MainWindow {
     /// The warning for a device that could not be reached while a host answered for it on the local network from
     /// another address than the saved one. "Continue" forgets what was saved and connects again, by the rules
     /// of a first connection; "Disconnect" leaves the device as it is, not connected.
-    fn warn_lan_answer_held(self: &Rc<Self>, key: &str) {
+    fn warn_lan_answer_held(self: &Rc<Self>, key: &str, retry_live: bool) {
         let name = self.device(key).map(|d| d.name).unwrap_or_default();
         let (this, key) = (Rc::clone(self), key.to_string());
         dialogs::warn_lan_answer_held(self.window.upcast_ref(), &name, move || {
@@ -3208,7 +3511,11 @@ impl MainWindow {
                 d.forget_address();
             }
             this.persist();
-            this.connect(&key, false);
+            if retry_live {
+                this.activate(&key);
+            } else {
+                this.connect(&key, false);
+            }
         });
     }
 
@@ -3244,6 +3551,7 @@ impl MainWindow {
             self.device_settings.lost("the device was removed");
         }
         self.camera_settings.removed(key);
+        self.connection_requests.borrow_mut().cancel(key);
         self.links.borrow_mut().remove(key); // dropping the link disconnects
         self.connected.borrow_mut().remove(key);
         self.channel_lists.borrow_mut().remove(key);
@@ -3259,7 +3567,7 @@ impl MainWindow {
 #[cfg(test)]
 mod tests {
     use super::{bar_span, keyring_step, place_bar_under_picture, stream_selectable, KeyringStep, Remember};
-    use super::{end_trial, wire, AfterLogin, Link, Paths, Phase, Trials, Wiring};
+    use super::{end_trial, release_on_demand, wire, AfterLogin, ConnectTarget, Device, Link, Paths, Phase, Trials, Wiring};
     use crate::ui::bridge::tests::{listened, Bench, Commands};
     use crate::ui::bridge::{Carried, DeviceEvent};
     use reoling::protocol::bc::model::{MSG_ID_LOGOUT, MSG_ID_VIDEO};
@@ -3367,6 +3675,8 @@ mod tests {
         playing: RefCell<Option<String>>,
         recording: Cell<bool>,
         playback_shown: Cell<bool>,
+        demand_device: RefCell<Option<Device>>,
+        connection_requests: RefCell<super::ConnectionRequests>,
     }
 
     impl Shell {
@@ -3387,6 +3697,8 @@ mod tests {
                 playing: RefCell::new(Some("hub".to_string())),
                 recording: Cell::new(true),
                 playback_shown: Cell::new(false),
+                demand_device: RefCell::new(None),
+                connection_requests: RefCell::default(),
             })
         }
 
@@ -3430,6 +3742,12 @@ mod tests {
             *self.playing.borrow_mut() = None;
             self.say(format!("stopped {key}"));
         }
+        fn release_unused_on_demand(&self) {
+            if let Some(device) = self.demand_device.borrow().as_ref() {
+                let playing = self.playing_key();
+                self.wired(|w| w.release_idle(device, playing.as_deref(), None, None, &mut self.connection_requests.borrow_mut()));
+            }
+        }
         fn suspended(&self, key: &str) {
             *self.playing.borrow_mut() = None;
             self.say(format!("suspended {key}"));
@@ -3464,6 +3782,137 @@ mod tests {
         fn grace(&self) {
             self.say("grace".into());
         }
+    }
+
+    #[test]
+    fn startup_plan_skips_known_battery_and_manual_on_demand_but_preserves_automatic_devices() {
+        let make = |key: &str| {
+            let mut device = Device::new(ConnectTarget::Uid(key.into()));
+            device.key = key.into();
+            device
+        };
+        let mut known = make("battery");
+        known.apply_identity("Garden Hub", "Reolink Solar Floodlight Cam");
+        let mut override_off = make("always");
+        override_off.apply_identity("Battery", "Reolink Solar Floodlight Cam");
+        override_off.on_demand = Some(false);
+        let mut override_on = make("manual");
+        override_on.on_demand = Some(true);
+        let devices = [known, make("unknown"), override_off, override_on];
+        assert_eq!(super::startup_connections(&devices, Some("battery"), true), (vec!["unknown".into(), "always".into()], None));
+        assert_eq!(super::startup_connections(&devices, Some("always"), true), (vec!["unknown".into(), "always".into()], Some("always".into())));
+        assert_eq!(super::startup_connections(&devices, Some("unknown"), false), (vec!["unknown".into(), "always".into()], None));
+    }
+
+    #[test]
+    fn credential_requests_are_promoted_and_cancelled_by_generation() {
+        use super::{ConnectionRequest, ConnectionRequests};
+        let mut requests = ConnectionRequests::default();
+        assert_eq!(requests.request("wired", 9, false), ConnectionRequest::Lookup);
+        assert_eq!(requests.request("wired", 10, true), ConnectionRequest::WaitingForPassword);
+        assert_eq!(requests.lookup_finished("wired", 10), None, "a waiting click is not a second lookup");
+        assert_eq!(requests.lookup_finished("wired", 9), Some(true), "show the login dialog after an explicit click");
+        assert!(!requests.is_connecting("wired"));
+
+        assert_eq!(requests.request("battery", 11, true), ConnectionRequest::Lookup);
+        assert!(requests.cancel("battery"));
+        assert_eq!(requests.request("battery", 12, true), ConnectionRequest::Lookup);
+        assert_eq!(requests.lookup_finished("battery", 11), None, "cancelled lookup may not resurrect a connection");
+        assert_eq!(requests.lookup_finished("battery", 12), Some(true));
+    }
+
+    #[test]
+    fn reconnect_waits_for_the_owning_retired_generation_and_can_be_cancelled() {
+        use super::{ConnectionRequest, ConnectionRequests};
+        let mut requests = ConnectionRequests::default();
+        requests.retire("battery", 7);
+        assert_eq!(requests.request("battery", 8, false), ConnectionRequest::WaitingForRetirement);
+        assert_eq!(requests.request("battery", 9, true), ConnectionRequest::WaitingForRetirement);
+        assert_eq!(requests.retirement_finished("battery", 6), None, "an unrelated old link cannot release the fence");
+        assert!(requests.is_connecting("battery"));
+        assert!(requests.cancel("battery"));
+        assert!(!requests.is_connecting("battery"));
+        assert_eq!(requests.retirement_finished("battery", 7), None, "cancelled reconnect must not start");
+        requests.retire("battery", 10);
+        assert_eq!(requests.request("battery", 11, true), ConnectionRequest::WaitingForRetirement);
+        assert_eq!(requests.retirement_finished("battery", 10), Some(true));
+        assert_eq!(requests.request("battery", 12, true), ConnectionRequest::Lookup);
+        assert_eq!(requests.lookup_finished("battery", 12), Some(true));
+    }
+
+    #[test]
+    fn on_demand_release_preserves_active_views_and_downloads() {
+        let mut device = Device::new(ConnectTarget::Uid("example".into()));
+        let key = device.key.clone();
+        assert!(!release_on_demand(&device, None, None, None, false));
+        device.on_demand = Some(true);
+        assert!(release_on_demand(&device, None, None, None, false));
+        assert!(!release_on_demand(&device, Some(&key), None, None, false));
+        assert!(!release_on_demand(&device, None, Some(&key), None, false));
+        assert!(!release_on_demand(&device, None, None, Some(&key), false));
+        assert!(!release_on_demand(&device, None, None, None, true));
+        assert!(release_on_demand(&device, Some("other"), None, None, false));
+    }
+
+    #[test]
+    fn stop_and_switch_release_on_demand_links_but_keep_automatic_and_playback_links() {
+        for (on_demand, switch, playback) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
+            let shell = Shell::new(false);
+            let mut device = Device::new(ConnectTarget::Uid("test".into()));
+            device.key = "hub".into();
+            device.on_demand = Some(on_demand);
+            *shell.demand_device.borrow_mut() = Some(device);
+            if playback {
+                shell.suspend_live();
+            } else if switch {
+                shell.play("nvr");
+            } else {
+                shell.stop();
+            }
+            let commands = shell.heard();
+            assert!(commands.iter().any(|c| c == "Stop"));
+            let should_release = on_demand && !playback;
+            assert_eq!(commands.iter().any(|c| c == "Shutdown"), should_release, "{on_demand} {switch} {playback}");
+            assert_eq!(shell.links.borrow().contains_key("hub"), !should_release);
+            assert_eq!(shell.connection_requests.borrow().is_retiring("hub", 0), should_release);
+        }
+    }
+
+    #[test]
+    fn stop_retains_an_on_demand_download_and_completion_releases_the_link() {
+        let shell = Shell::new(false);
+        let mut device = Device::new(ConnectTarget::Uid("test".into()));
+        device.key = "hub".into();
+        device.on_demand = Some(true);
+        *shell.demand_device.borrow_mut() = Some(device);
+        let at = reoling::CivilTime::new(2026, 12, 28, 0, 0, 0);
+        let request = crate::ui::bridge::DownloadRequest {
+            session: 8, channel: 5, day: at, start: at, duration: Some(30),
+            stream: reoling::RecordStream::Sub, dir: std::env::temp_dir(),
+            device: "camera".into(), camera: "camera".into(),
+        };
+        shell.links.borrow()["hub"].link.download(request);
+        shell.heard();
+        shell.stop();
+        assert_eq!(shell.heard(), ["Stop", "talk ended", "stopped hub"]);
+        assert!(shell.links.borrow()["hub"].link.has_download());
+        shell.links.borrow()["hub"].link.download_finished(99);
+        shell.release_unused_on_demand();
+        assert!(shell.links.borrow().contains_key("hub"));
+        assert!(shell.heard().is_empty());
+        shell.links.borrow()["hub"].link.download_finished(8);
+        shell.release_unused_on_demand();
+        assert_eq!(shell.heard(), ["Shutdown"]);
+        assert!(shell.connection_requests.borrow().is_retiring("hub", 0));
+    }
+
+    #[test]
+    fn releasing_a_device_sends_shutdown_and_cancels_the_trial() {
+        let shell = Shell::new(true);
+        shell.wired(|w| w.disconnect("hub"));
+        assert_eq!(shell.heard(), ["CancelTrial", "Shutdown", "ended hub"]);
+        assert!(!shell.links.borrow().contains_key("hub"));
+        assert!(shell.trials.borrow().running().is_empty());
     }
 
     /// Each of the window's paths, run whole as the window runs it: the commands its links get and the window's
